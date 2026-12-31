@@ -1,0 +1,177 @@
+namespace bloodgauge.core
+
+/// Core error type for Bloodgauge operations.
+@derive(Eq)
+pub enum GaugeError {
+    BadInput { msg: str }
+    PayloadTooLarge { len: u64, max: u64 }
+    Unauthorized
+    NotFound { msg: str }
+    RateLimited
+    QueueFull
+    Db { msg: str }
+}
+
+/// Normalized event accepted from PostHog SDK endpoints (/capture, /e, /batch, /identify).
+pub struct IngestEvent {
+    pub event_uuid: str
+    pub api_key: str
+    pub event_name: str
+    pub distinct_id: str
+    pub anon_distinct_id: str
+    pub ts_ms: i64
+    pub props_json: str
+    pub set_json: str
+    pub set_once_json: str
+}
+
+/// Batcher configuration and runtime counters.
+@derive(Copy)
+pub struct BatcherConfig {
+    pub max_queue: u64
+    pub flush_size: u64
+    pub flush_interval_ms: u64
+}
+
+pub fn BatcherConfig.defaults() -> BatcherConfig {
+    BatcherConfig {
+        max_queue: 100000u64,
+        flush_size: 1000u64,
+        flush_interval_ms: 250u64,
+    }
+}
+
+/// Result of flushing buffered events to SQLite.
+@derive(Copy)
+pub struct FlushStats {
+    pub flushed: u64
+    pub inserted: u64
+    pub deduped: u64
+    pub failed: u64
+}
+
+/// Overview analytics response for dashboard and MCP.
+@derive(std.Json)
+pub struct EventCount {
+    pub event_name: str
+    pub count: u64
+    pub unique_users: u64
+}
+
+@derive(std.Json)
+pub struct DailyPoint {
+    pub day_ymd: i64
+    pub events: u64
+    pub dau_approx: u64
+    pub dau_exact: u64
+}
+
+@derive(std.Json)
+pub struct Overview {
+    pub days: u64
+    pub total_events: u64
+    pub prev_total_events: u64
+    pub dau_approx: u64
+    pub wau_approx: u64
+    pub mau_approx: u64
+    pub dau_exact: u64
+    pub top_events: Vec<EventCount>
+    pub daily: Vec<DailyPoint>
+}
+
+/// Funnel step result.
+@derive(std.Json)
+pub struct FunnelStepResult {
+    pub step: u64
+    pub event_name: str
+    pub count: u64
+    pub conversion_from_prev: f64
+    pub conversion_from_first: f64
+}
+
+@derive(std.Json)
+pub struct FunnelResult {
+    pub days: u64
+    pub window_hours: u64
+    pub query_ms: f64
+    pub steps: Vec<FunnelStepResult>
+}
+
+/// Retention cohort row.
+@derive(std.Json)
+pub struct RetentionRow {
+    pub cohort_ymd: i64
+    pub cohort_size: u64
+    pub retained: Vec<u64>
+    pub pct: Vec<f64>
+}
+
+@derive(std.Json)
+pub struct RetentionResult {
+    pub start_event: str
+    pub return_event: str
+    pub periods: u64
+    pub unit: str
+    pub query_ms: f64
+    pub rows: Vec<RetentionRow>
+}
+
+/// Property breakdown item.
+@derive(std.Json)
+pub struct BreakdownItem {
+    pub value: str
+    pub count: u64
+}
+
+/// Stored event row returned by API/MCP.
+@derive(std.Json)
+pub struct EventRecord {
+    pub id: i64
+    pub event_uuid: str
+    pub event_name: str
+    pub person_id: i64
+    pub distinct_id: str
+    pub ts_ms: i64
+    pub props_json: str
+}
+
+/// Stored person record.
+@derive(std.Json)
+pub struct PersonRecord {
+    pub id: i64
+    pub props_json: str
+    pub first_seen: i64
+    pub last_seen: i64
+    pub distinct_ids: Vec<str>
+}
+
+/// Feature flag definition.
+@derive(std.Json)
+pub struct FeatureFlag {
+    pub flag_key: str
+    pub enabled: bool
+    pub rollout_pct: u64
+    pub filters_json: str
+    pub payload_json: str
+    pub updated_at: i64
+}
+
+/// Flag evaluation request input.
+pub struct FlagEvalContext {
+    pub distinct_id: str
+    pub props_json: str
+}
+
+/// Flag filter rule (simple equality, contains, or in-list on person properties).
+@derive(std.Json)
+pub struct FlagFilter {
+    pub key: str
+    pub op: str
+    pub value: str
+}
+
+/// Decoded batch request outcome.
+pub struct DecodeBatchResult {
+    pub api_key: str
+    pub events: Vec<IngestEvent>
+}

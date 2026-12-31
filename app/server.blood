@@ -1,0 +1,842 @@
+namespace bloodgauge
+
+pub struct ServerConfig {
+    pub host: str
+    pub port: u16
+    pub db_path: str
+    pub admin_token: str
+    pub max_body_bytes: u64
+    pub rate_limit_rps: u64
+    pub retention_days: u64
+    pub cookieless: bool
+    pub no_auth: bool
+}
+
+/// Bloodgauge HTTP server state.
+pub struct GaugeHandler {
+    pub cfg: ServerConfig
+    pub batcher: bloodgauge.core.WriteBatcher
+    pub flags: bloodgauge.core.FlagEngine
+    pub sip_key: std.crypto.SipKey
+    pub limiter: ratelimit.AtomicLimiter
+    pub login_limiter: ratelimit.AtomicLimiter
+    pub registry: metrics.Registry
+    pub c_requests: metrics.Counter
+    pub c_events_in: metrics.Counter
+    pub c_events_flushed: metrics.Counter
+    pub c_events_deduped: metrics.Counter
+    pub c_rate_limited: metrics.Counter
+    pub c_payload_too_large: metrics.Counter
+    pub g_queue_depth: metrics.Gauge
+    pub last_prune_ms: i64
+    pub last_flag_reload_ms: i64
+    pub save_failed: bool
+    pub last_save_log_ms: i64
+    pub dropped_events: u64
+}
+
+priv fn GaugeHandler.close(move h: GaugeHandler) {
+    h.c_requests.close()
+    h.c_events_in.close()
+    h.c_events_flushed.close()
+    h.c_events_deduped.close()
+    h.c_rate_limited.close()
+    h.c_payload_too_large.close()
+    h.g_queue_depth.close()
+    h.registry.close()
+}
+
+/// Non-blocking per-connection state so idle keep-alive sockets never block other clients.
+linear struct ConnState {
+    fd: std.os.Fd
+    rx: std.bytes.Bytes
+    last_active_ms: i64
+}
+
+priv fn parse_ipv4(host: str) -> u32 {
+    let h = host.trim()
+    if h == "0.0.0.0" { return http.ANY_ADDR }
+    if h == "127.0.0.1" || h == "localhost" { return http.LOOPBACK }
+    let parts = h.split(".")
+    if parts.len() != 4u64 { return http.LOOPBACK }
+    let a = std.num.parse_u64(parts[0]) catch { _ => return http.LOOPBACK }
+    let b = std.num.parse_u64(parts[1]) catch { _ => return http.LOOPBACK }
+    let c = std.num.parse_u64(parts[2]) catch { _ => return http.LOOPBACK }
+    let d = std.num.parse_u64(parts[3]) catch { _ => return http.LOOPBACK }
+    if a > 255u64 || b > 255u64 || c > 255u64 || d > 255u64 { return http.LOOPBACK }
+    ((a << 24u64) | (b << 16u64) | (c << 8u64) | d).to_u32()
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn add_sec_headers(move r: http.Response) -> http.Response {
+    r.with_header("X-Content-Type-Options", "nosniff")
+}
+
+priv fn add_cors(move r: http.Response) -> http.Response {
+    add_sec_headers(move r)
+     .with_header("Access-Control-Allow-Origin", "*")
+     .with_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+     .with_header("Access-Control-Allow-Headers", "Content-Type, Authorization, Content-Encoding, X-Requested-With")
+}
+
+priv fn json_resp(status: u16, move body: str, allow_cors: bool) -> http.Response {
+    let r = http.Response.text(status, move body).with_content_type("application/json; charset=utf-8")
+    if allow_cors { add_cors(move r) } else { add_sec_headers(move r) }
+}
+
+priv fn err_json(status: u16, msg: str, allow_cors: bool) -> http.Response {
+    let q = bloodgauge.core.json_quote(msg)
+    json_resp(status, "{\"error\":${q}}", allow_cors)
+}
+
+priv fn query_param(query: str, name: str) -> Option<str> {
+    if query.is_empty() { return .None }
+    let parts = query.split("&")
+    for p in parts {
+        let eq = p.find("=") catch { std.NotFound { .. } => continue }
+        let k = p[0..eq].trim()
+        if k == name {
+            return .Some(bloodgauge.core.url_decode(p[(eq + 1u64)..p.len()].clone()))
+        }
+    }
+    .None
+}
+
+priv fn is_authorized(cfg: ServerConfig, req: http.WireRequest, rx: [u8]) -> bool {
+    if cfg.admin_token.trim().is_empty() {
+        return true
+    }
+    if http.header_str_opt(req, rx, "authorization") is .Some(auth) {
+        if bloodgauge.core.extract_bearer_token(auth) is .Some(tok) {
+            if bloodgauge.core.constant_time_token_eq(cfg.admin_token, tok) {
+                return true
+            }
+        }
+    }
+    if http.header_str_opt(req, rx, "cookie") is .Some(cookie) {
+        if bloodgauge.core.extract_cookie(cookie, "bg_session") is .Some(tok) {
+            if bloodgauge.core.constant_time_token_eq(cfg.admin_token, tok) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn flush_if_needed(mut h: GaugeHandler, force: bool) needs { sql.Db, std.sys.Clock } {
+    let tnow = now_ms()
+    if force || h.batcher.should_flush(tnow) {
+        let stats = h.batcher.flush(tnow) catch {
+            _ => {
+                // The events stay in the queue. The main loop writes this to the log.
+                h.save_failed = true
+                bloodgauge.core.FlushStats { flushed: 0u64, inserted: 0u64, deduped: 0u64, failed: 0u64 }
+            }
+        }
+        h.dropped_events += stats.failed
+        h.c_events_flushed.add(stats.flushed)
+        h.c_events_deduped.add(stats.deduped)
+        h.g_queue_depth.set(h.batcher.depth().to_i64())
+    }
+    if h.cfg.retention_days > 0u64 && (tnow - h.last_prune_ms) >= 86_400_000i64 {
+        let _ = try bloodgauge.core.prune_retention(h.cfg.retention_days, tnow)
+        h.last_prune_ms = tnow
+    }
+}
+
+priv fn handle_ingest(mut h: GaugeHandler, req: http.WireRequest, body_bytes: [u8], rx: [u8], query: str, is_identify: bool, is_v1_capture: bool) -> http.Response needs { sql.Db, std.sys.Clock } {
+    if body_bytes.len > h.cfg.max_body_bytes {
+        h.c_payload_too_large.inc()
+        return err_json(413u16, "payload exceeds max size", true)
+    }
+    let ce = http.header_str_opt(req, rx, "content-encoding") ?? ""
+    let ct = http.header_str_opt(req, rx, "content-type") ?? ""
+    let json_text = bloodgauge.core.unwrap_posthog_body(body_bytes, ce, ct, query, h.cfg.max_body_bytes) catch {
+        bloodgauge.core.GaugeError.PayloadTooLarge { .. } => {
+            h.c_payload_too_large.inc()
+            return err_json(413u16, "decompressed payload exceeds max size", true)
+        },
+        bloodgauge.core.GaugeError.BadInput { msg } => return err_json(400u16, msg, true),
+        _ => return err_json(400u16, "invalid request payload", true),
+    }
+    let tnow = now_ms()
+    let decoded = bloodgauge.core.decode_posthog_payload(json_text, tnow, h.batcher.next_seq(), is_identify, h.sip_key) catch {
+        bloodgauge.core.GaugeError.BadInput { msg } => return err_json(400u16, msg, true),
+        _ => return err_json(400u16, "invalid event payload", true),
+    }
+    // Extract project api_key from body, Authorization: Bearer, X-API-Key, or ?token= (Capture V1 sends Bearer header).
+    let key_to_check = if !decoded.api_key.is_empty() {
+        decoded.api_key.clone()
+    } else if decoded.events.len() > 0u64 && !decoded.events[0].api_key.is_empty() {
+        decoded.events[0].api_key.clone()
+    } else if http.header_str_opt(req, rx, "authorization") is .Some(auth) {
+        bloodgauge.core.extract_bearer_token(auth) ?? ""
+    } else if http.header_str_opt(req, rx, "x-api-key") is .Some(xk) {
+        xk.trim().clone()
+    } else {
+        query_param(query, "token") ?? ""
+    }
+    let _proj_check = bloodgauge.core.resolve_project_id(key_to_check) catch {
+        bloodgauge.core.GaugeError.Unauthorized => return err_json(401u16, "invalid or missing api_key", true),
+        _ => return err_json(500u16, "project validation error", true),
+    }
+    // Stamp validated api_key onto any decoded events that omitted it (e.g. Capture V1 events), and
+    // check the key of every event that carries its own.
+    for i in 0..decoded.events.len() {
+        if decoded.events[i].api_key.is_empty() {
+            decoded.events[i].api_key = key_to_check.clone()
+        } else if decoded.events[i].api_key != key_to_check {
+            let known = bloodgauge.core.is_known_key(decoded.events[i].api_key) catch { _ => return err_json(500u16, "project validation error", true) }
+            if !known { return err_json(401u16, "an event in the batch has an invalid api_key", true) }
+        }
+    }
+    h.batcher.enqueue_batch(decoded.events.view_of()) catch {
+        _ => return err_json(429u16, "ingestion queue full, retry later", true),
+    }
+    h.c_events_in.add(decoded.events.len())
+    h.g_queue_depth.set(h.batcher.depth().to_i64())
+    flush_if_needed(mut h, false)
+    if is_v1_capture {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"results\":{")
+        for i in 0..decoded.events.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            std.json.push_str_with(mut out, decoded.events[i].event_uuid, std.json.PutStrOptions {})
+            out.push_str(":{\"result\":\"ok\"}")
+        }
+        out.push_str("}}")
+        let body = out.to_str() catch { _ => "{\"results\":{}}" }
+        return json_resp(200u16, body, true)
+    }
+    json_resp(200u16, "{\"status\":1}", true)
+}
+
+priv fn handle_flags_eval(mut h: GaugeHandler, req: http.WireRequest, body_bytes: [u8], rx: [u8], query: str) -> http.Response needs { sql.Db, std.sys.Clock } {
+    if body_bytes.len > h.cfg.max_body_bytes {
+        h.c_payload_too_large.inc()
+        return err_json(413u16, "payload exceeds max size", true)
+    }
+    let ce = http.header_str_opt(req, rx, "content-encoding") ?? ""
+    let ct = http.header_str_opt(req, rx, "content-type") ?? ""
+    let distinct_id = ""
+    let props_json = "{}"
+    if body_bytes.len > 0u64 {
+        let json_text = bloodgauge.core.unwrap_posthog_body(body_bytes, ce, ct, query, h.cfg.max_body_bytes) catch {
+            _ => return err_json(400u16, "invalid flags payload", true)
+        }
+        let m = bloodgauge.core.parse_json_object_raw(json_text, h.sip_key) catch {
+            _ => return err_json(400u16, "invalid flags JSON", true)
+        }
+        distinct_id = bloodgauge.core.raw_map_str(m, "distinct_id")
+        props_json = bloodgauge.core.raw_map_obj(m, "person_properties")
+        if props_json == "{}" {
+            props_json = bloodgauge.core.raw_map_obj(m, "properties")
+        }
+    }
+    // If request omitted person_properties, merge stored person properties for this distinct_id.
+    if !distinct_id.is_empty() && (props_json.trim().is_empty() || props_json.trim() == "{}") {
+        flush_if_needed(mut h, true)
+        let proj = bloodgauge.core.get_default_project() catch { _ => bloodgauge.core.ProjectRow { id: 1i64, name: "", public_key: "", created_at: 0i64 } }
+        let stored = bloodgauge.core.get_person_props(proj.id, distinct_id) catch { _ => "{}" }
+        if !stored.is_empty() && stored != "{}" {
+            props_json = stored
+        }
+    }
+    let ctx = bloodgauge.core.FlagEvalContext { distinct_id: distinct_id, props_json: props_json }
+    // Evaluate purely from FlagEngine's in-memory cache (zero SQLite hits for flag definitions).
+    let resp_json = h.flags.eval_cached_json(ctx)
+    json_resp(200u16, resp_json, true)
+}
+
+@derive(std.Json)
+priv struct LoginReq {
+    token: str
+}
+
+@derive(std.Json)
+priv struct FunnelReq {
+    steps: Vec<str>
+    days: Option<u64> = .None
+    window_hours: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct UpsertFlagReq {
+    flag_key: str
+    enabled: bool
+    rollout_pct: Option<u64> = .None
+    filters_json: Option<str> = .None
+    payload_json: Option<str> = .None
+}
+
+priv fn dispatch(mut h: GaugeHandler, req: http.WireRequest, body_bytes: [u8], rx: [u8]) -> http.Response needs { sql.Db, std.sys.Clock } {
+    h.c_requests.inc()
+    let method = req.head.method
+    let path = http.path(rx, req.head)
+    let query = http.query_text(rx, req.head)
+
+    // CORS preflight only for public PostHog SDK routes (not /api/v1/* admin routes).
+    if method == http.Method.Options {
+        if path.starts_with("/api/v1/") {
+            return add_sec_headers(http.Response.no_content())
+        }
+        return add_cors(http.Response.no_content())
+    }
+
+    if path == "/health" {
+        let body = "{\"ok\":true,\"db\":\"ok\",\"queue_depth\":${h.batcher.depth()},\"total_enqueued\":${h.batcher.total_enqueued},\"total_flushed\":${h.batcher.total_flushed},\"total_deduped\":${h.batcher.total_deduped}}"
+        return json_resp(200u16, body, false)
+    }
+    if path == "/metrics" {
+        let txt = h.registry.export_prometheus()
+        return add_sec_headers(http.Response.text(200u16, move txt).with_content_type("text/plain; version=0.0.4; charset=utf-8"))
+    }
+
+    if method == http.Method.Get && (path == "/" || path == "/app" || path == "/app/") {
+        let html = dashboard_html()
+        return add_sec_headers(http.Response.text(200u16, move html).with_content_type("text/html; charset=utf-8"))
+    }
+
+    // Browser posthog-js remote config endpoint: GET /array/<api_key>/config(.js)
+    if method == http.Method.Get && path.starts_with("/array/") && (path.ends_with("/config") || path.ends_with("/config.js")) {
+        let is_js = path.ends_with("/config.js")
+        let suffix_len = if is_js { 10u64 } else { 7u64 }
+        let key_part = if path.len() > 7u64 + suffix_len {
+            bloodgauge.core.url_decode(path[7..(path.len() - suffix_len)].clone())
+        } else {
+            ""
+        }
+        let _pk = bloodgauge.core.resolve_project_id(key_part) catch {
+            bloodgauge.core.GaugeError.Unauthorized => return err_json(401u16, "invalid or missing api_key", true),
+            _ => return err_json(500u16, "project validation error", true),
+        }
+        let qk = bloodgauge.core.json_quote(key_part)
+        let cfg_json = "{\"token\":${qk},\"supportedCompression\":[\"gzip\",\"gzip-js\"],\"sessionRecording\":false,\"surveys\":false}"
+        if is_js {
+            let js_body = "window._POSTHOG_REMOTE_CONFIG = window._POSTHOG_REMOTE_CONFIG || {}; window._POSTHOG_REMOTE_CONFIG[${qk}] = { config: ${cfg_json}, siteApps: [] };"
+            return add_cors(http.Response.text(200u16, move js_body).with_content_type("application/javascript; charset=utf-8"))
+        }
+        return json_resp(200u16, cfg_json, true)
+    }
+
+    // Public PostHog SDK ingestion & flag evaluation endpoints (CORS allowed, rate-limited)
+    if method == http.Method.Post && (path == "/capture/" || path == "/capture" || path == "/e/" || path == "/e" || path == "/batch/" || path == "/batch" || path == "/i/v0/e/" || path == "/i/v0/e" || path == "/i/v1/analytics/events" || path == "/i/v1/analytics/events/" || path == "/identify" || path == "/identify/") {
+        if !h.limiter.allow(std.sys.Clock.now()) {
+            h.c_rate_limited.inc()
+            return err_json(429u16, "rate limit exceeded", true)
+        }
+        let is_id = path == "/identify" || path == "/identify/"
+        let is_v1 = path == "/i/v1/analytics/events" || path == "/i/v1/analytics/events/"
+        return handle_ingest(mut h, req, body_bytes, rx, query, is_id, is_v1)
+    }
+    if method == http.Method.Post && (path == "/flags/" || path == "/flags" || path == "/decide/" || path == "/decide") {
+        if !h.limiter.allow(std.sys.Clock.now()) {
+            h.c_rate_limited.inc()
+            return err_json(429u16, "rate limit exceeded", true)
+        }
+        return handle_flags_eval(mut h, req, body_bytes, rx, query)
+    }
+
+    // Admin login endpoint (rate-limited against brute-force attacks, no wildcard CORS)
+    if method == http.Method.Post && path == "/api/v1/login" {
+        if !h.login_limiter.allow(std.sys.Clock.now()) {
+            h.c_rate_limited.inc()
+            return err_json(429u16, "too many login attempts", false)
+        }
+        let txt = std.text.from_utf8_slice(body_bytes) catch { _ => return err_json(400u16, "invalid UTF-8", false) }
+        let lr = std.json.decode<LoginReq>(txt) catch { _ => return err_json(400u16, "invalid JSON", false) }
+        if !h.cfg.admin_token.trim().is_empty() && !bloodgauge.core.constant_time_token_eq(h.cfg.admin_token, lr.token) {
+            return err_json(401u16, "invalid token", false)
+        }
+        let r = json_resp(200u16, "{\"ok\":true}", false)
+        return r.with_header("Set-Cookie", "bg_session=${h.cfg.admin_token}; HttpOnly; SameSite=Lax; Path=/")
+    }
+
+    // Admin API auth gate (no wildcard CORS)
+    if path.starts_with("/api/v1/") {
+        if !is_authorized(h.cfg, req, rx) {
+            return err_json(401u16, "unauthorized", false)
+        }
+        flush_if_needed(mut h, true)
+        let tnow = now_ms()
+
+        if method == http.Method.Get && path == "/api/v1/project" {
+            let proj = bloodgauge.core.get_default_project() catch { _ => return err_json(500u16, "project missing", false) }
+            return json_resp(200u16, "{\"id\":${proj.id},\"name\":${bloodgauge.core.json_quote(proj.name)},\"public_key\":${bloodgauge.core.json_quote(proj.public_key)}}", false)
+        }
+        if method == http.Method.Get && path == "/api/v1/overview" {
+            let days = std.num.parse_u64(query_param(query, "days") ?? "7") catch { _ => 7u64 }
+            let ov = bloodgauge.core.get_overview(days, tnow, h.sip_key) catch { _ => return err_json(500u16, "db error", false) }
+            return json_resp(200u16, std.json.encode(ov), false)
+        }
+        if method == http.Method.Post && path == "/api/v1/funnel" {
+            let txt = std.text.from_utf8_slice(body_bytes) catch { _ => return err_json(400u16, "invalid UTF-8", false) }
+            let fr_req = std.json.decode<FunnelReq>(txt) catch { _ => return err_json(400u16, "invalid funnel JSON", false) }
+            let proj = bloodgauge.core.get_default_project() catch { _ => return err_json(500u16, "project missing", false) }
+            let res = bloodgauge.core.run_funnel_for_project(proj.id, fr_req.steps.view_of(), fr_req.days ?? 14u64, fr_req.window_hours ?? 24u64, tnow) catch {
+                bloodgauge.core.GaugeError.BadInput { msg } => return err_json(400u16, msg, false),
+                _ => return err_json(500u16, "funnel error", false),
+            }
+            return json_resp(200u16, std.json.encode(res), false)
+        }
+        if method == http.Method.Get && path == "/api/v1/retention" {
+            let se = query_param(query, "start_event") ?? "signup"
+            let re = query_param(query, "return_event") ?? "activate"
+            let unit = query_param(query, "unit") ?? "week"
+            let periods = std.num.parse_u64(query_param(query, "periods") ?? "6") catch { _ => 6u64 }
+            let res = bloodgauge.core.get_retention(se, re, periods, unit, tnow, h.sip_key) catch { _ => return err_json(500u16, "retention error", false) }
+            return json_resp(200u16, std.json.encode(res), false)
+        }
+        if method == http.Method.Get && path == "/api/v1/breakdown" {
+            let ev = query_param(query, "event_name") ?? ""
+            let prop = query_param(query, "prop") ?? "$$current_url"
+            let days = std.num.parse_u64(query_param(query, "days") ?? "7") catch { _ => 7u64 }
+            let items = bloodgauge.core.get_property_breakdown(ev, prop, days, tnow, h.sip_key) catch { _ => return err_json(500u16, "breakdown error", false) }
+            return json_resp(200u16, std.json.encode(items), false)
+        }
+        if method == http.Method.Get && path == "/api/v1/events" {
+            let ev = query_param(query, "event_name") ?? ""
+            let pid = std.num.parse_i64(query_param(query, "person_id") ?? "0") catch { _ => 0i64 }
+            let lim = std.num.parse_u64(query_param(query, "limit") ?? "50") catch { _ => 50u64 }
+            let rows = bloodgauge.core.query_recent_events(ev, pid, lim) catch { _ => return err_json(500u16, "events error", false) }
+            return json_resp(200u16, std.json.encode(rows), false)
+        }
+        if method == http.Method.Get && path == "/api/v1/persons" {
+            let lim = std.num.parse_u64(query_param(query, "limit") ?? "50") catch { _ => 50u64 }
+            let rows = bloodgauge.core.list_persons(lim) catch { _ => return err_json(500u16, "persons error", false) }
+            return json_resp(200u16, std.json.encode(rows), false)
+        }
+        if method == http.Method.Get && path == "/api/v1/stream" {
+            let after_s = http.header_str_opt(req, rx, "last-event-id") ?? (query_param(query, "after_id") ?? "0")
+            let after_id = std.num.parse_i64(after_s.trim()) catch { _ => 0i64 }
+            let rows = bloodgauge.core.query_events_after(after_id, 20u64) catch { _ => [] }
+            let out = std.bytes.Bytes.new()
+            for r in rows {
+                let frame = http.format_sse_event(.None, .Some("${r.id}"), std.json.encode(r), .Some(3000u64))
+                out.push_str(frame)
+            }
+            if rows.is_empty() {
+                out.push_str("retry: 3000\n: keepalive\n\n")
+            }
+            let body = out.to_str() catch { _ => "" }
+            return add_sec_headers(http.Response.text(200u16, move body).with_content_type("text/event-stream; charset=utf-8").with_header("Cache-Control", "no-cache"))
+        }
+        if method == http.Method.Get && path == "/api/v1/export" {
+            let fmt = (query_param(query, "format") ?? "csv").lower()
+            let lim = std.num.parse_u64(query_param(query, "limit") ?? "500") catch { _ => 500u64 }
+            let rows = bloodgauge.core.query_recent_events("", 0i64, lim) catch { _ => return err_json(500u16, "export error", false) }
+            if fmt == "ndjson" {
+                let body = bloodgauge.core.export_events_ndjson(rows.view_of())
+                return add_sec_headers(http.Response.text(200u16, move body).with_content_type("application/x-ndjson; charset=utf-8"))
+            }
+            let body = bloodgauge.core.export_events_csv(rows.view_of())
+            return add_sec_headers(http.Response.text(200u16, move body).with_content_type("text/csv; charset=utf-8"))
+        }
+        if method == http.Method.Get && path == "/api/v1/flags" {
+            let flags = bloodgauge.core.list_flags_db() catch { _ => return err_json(500u16, "flags error", false) }
+            return json_resp(200u16, std.json.encode(flags), false)
+        }
+        if method == http.Method.Post && path == "/api/v1/flags" {
+            let txt = std.text.from_utf8_slice(body_bytes) catch { _ => return err_json(400u16, "invalid UTF-8", false) }
+            let f_req = std.json.decode<UpsertFlagReq>(txt) catch { _ => return err_json(400u16, "invalid flag JSON", false) }
+            let proj = bloodgauge.core.get_default_project() catch { _ => return err_json(500u16, "project missing", false) }
+            let flag = bloodgauge.core.upsert_flag_db(
+                proj.id,
+                f_req.flag_key,
+                f_req.enabled,
+                f_req.rollout_pct,
+                f_req.filters_json,
+                f_req.payload_json,
+                tnow,
+            ) catch {
+                bloodgauge.core.GaugeError.BadInput { msg } => return err_json(400u16, msg, false),
+                _ => return err_json(500u16, "flag save error", false),
+            }
+            h.flags.put_cached(flag.clone())
+            return json_resp(200u16, std.json.encode(flag), false)
+        }
+        if method == http.Method.Delete && path.starts_with("/api/v1/flags/") {
+            let key = bloodgauge.core.url_decode(path[14..path.len()].clone())
+            let deleted = bloodgauge.core.delete_flag_db(key) catch { _ => return err_json(500u16, "flag delete error", false) }
+            h.flags.invalidate(key)
+            return json_resp(200u16, "{\"deleted\":${if deleted { "true" } else { "false" }}}", false)
+        }
+    }
+
+    err_json(404u16, "not found", false)
+}
+
+priv fn find_head_end(b: [u8]) -> Option<u64> {
+    if b.len < 4u64 { return .None }
+    for i in 0..(b.len - 3u64) {
+        if b[i] == 13u8 && b[i + 1u64] == 10u8 && b[i + 2u64] == 13u8 && b[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn hex_digit(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i64() }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8 + 10u8).to_i64() }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8 + 10u8).to_i64() }
+    -1i64
+}
+
+/// Try decoding a complete Transfer-Encoding: chunked body starting at offset 0 of `buf`.
+/// Returns:
+///   .Some(.Ok((decoded_bytes, total_consumed))) when complete
+///   .Some(.Err(true)) when payload exceeds max_bytes (413)
+///   .Some(.Err(false)) when chunk framing is malformed (400)
+///   .None when more bytes are needed from the socket
+priv fn try_decode_chunked(buf: [u8], max_bytes: u64) -> Option<Result<(Vec<u8>, u64), bool>> {
+    let out = Vec.new<u8>()
+    let pos = 0u64
+    while true {
+        // Find \r\n ending chunk size line
+        let line_end: Option<u64> = .None
+        if pos + 2u64 > buf.len { return .None }
+        for i in pos..(buf.len - 1u64) {
+            if buf[i] == 13u8 && buf[i + 1u64] == 10u8 {
+                line_end = .Some(i)
+                break
+            }
+        }
+        let le = line_end ?? return .None
+        let chunk_size = 0u64
+        let saw_digit = false
+        for i in pos..le {
+            let b = buf[i]
+            if b == 59u8 { break }
+            let d = hex_digit(b)
+            if d < 0i64 { return .Some(.Err(false)) }
+            saw_digit = true
+            chunk_size = (chunk_size << 4u64) | d.to_u64()
+            if chunk_size > max_bytes { return .Some(.Err(true)) }
+        }
+        if !saw_digit { return .Some(.Err(false)) }
+        pos = le + 2u64
+        if chunk_size == 0u64 {
+            // Final CRLF after 0\r\n
+            if pos + 2u64 > buf.len { return .None }
+            if buf[pos] != 13u8 || buf[pos + 1u64] != 10u8 {
+                return .Some(.Err(false))
+            }
+            return .Some(.Ok((out, pos + 2u64)))
+        }
+        if out.len() + chunk_size > max_bytes {
+            return .Some(.Err(true))
+        }
+        if pos + chunk_size + 2u64 > buf.len {
+            return .None
+        }
+        for i in pos..(pos + chunk_size) {
+            out.push(buf[i])
+        }
+        pos += chunk_size
+        if buf[pos] != 13u8 || buf[pos + 1u64] != 10u8 {
+            return .Some(.Err(false))
+        }
+        pos += 2u64
+    }
+    .None
+}
+
+/// Advance one non-blocking connection. Returns true to keep the connection open, false to close it.
+priv fn step_conn(mut h: GaugeHandler, mut c: ConnState, tnow: i64) -> bool needs { sql.Db, std.sys.Net, std.sys.Clock } {
+    // Try a non-blocking read (0 = EOF -> close; Err = EAGAIN/would-block -> keep waiting).
+    match (try std.sys.Net.recv_upto(c.fd, mut c.rx, 65536u64)) {
+        .Ok(got) => {
+            if got == 0u64 { return false }
+            c.last_active_ms = tnow
+        },
+        .Err(_) => {
+            if (tnow - c.last_active_ms) > 30_000i64 {
+                return false
+            }
+            // No new bytes yet; still try processing if we already have buffered bytes.
+            if c.rx.len() == 0u64 {
+                return true
+            }
+        },
+    }
+
+    let max_wire = h.cfg.max_body_bytes + 65536u64
+    let limits = http.ConnLimits { max_head: 65536u64, max_headers: 128u64 }
+    let tx = std.bytes.Bytes.with_capacity(4096u64)
+
+    while true {
+        let head_end_opt = find_head_end(c.rx.view_of())
+        let head_end = match head_end_opt {
+            .Some(he) => he,
+            .None => {
+                if c.rx.len() > 65536u64 {
+                    let er = err_json(431u16, "request headers too large", false)
+                    let date_s = http.format_date(std.sys.Clock.wall())
+                    tx.clear()
+                    http.write_response(mut tx, move er, std.bytes.of_str(date_s).view_of(), true, http.BodyMode.Full)
+                    let _ = try std.sys.Net.send(c.fd, tx.view_of())
+                    return false
+                }
+                return true
+            },
+        }
+        let head = http.parse_head(c.rx.view_of(), head_end, limits) catch {
+            _ => {
+                let er = err_json(400u16, "malformed HTTP request", false)
+                let date_s = http.format_date(std.sys.Clock.wall())
+                tx.clear()
+                http.write_response(mut tx, move er, std.bytes.of_str(date_s).view_of(), true, http.BodyMode.Full)
+                let _ = try std.sys.Net.send(c.fd, tx.view_of())
+                return false
+            },
+        }
+        let wire_len = 0u64
+        let body_vec = Vec.new<u8>()
+        let is_chunked = head.chunked
+
+        if is_chunked {
+            let rx_view = c.rx.view_of()
+            let after_head = rx_view[head_end..rx_view.len]
+            match try_decode_chunked(after_head, h.cfg.max_body_bytes) {
+                .None => {
+                    if c.rx.len() > max_wire {
+                        h.c_payload_too_large.inc()
+                        let er = err_json(413u16, "payload exceeds max size", true)
+                        let date_s = http.format_date(std.sys.Clock.wall())
+                        tx.clear()
+                        http.write_response(mut tx, move er, std.bytes.of_str(date_s).view_of(), true, http.BodyMode.Full)
+                        let _ = try std.sys.Net.send(c.fd, tx.view_of())
+                        return false
+                    }
+                    return true
+                },
+                .Some(.Err(too_large)) => {
+                    let code = if too_large { 413u16 } else { 400u16 }
+                    let msg = if too_large { "payload exceeds max size" } else { "malformed chunked body" }
+                    if too_large { h.c_payload_too_large.inc() }
+                    let er = err_json(code, msg, true)
+                    let date_s = http.format_date(std.sys.Clock.wall())
+                    tx.clear()
+                    http.write_response(mut tx, move er, std.bytes.of_str(date_s).view_of(), true, http.BodyMode.Full)
+                    let _ = try std.sys.Net.send(c.fd, tx.view_of())
+                    return false
+                },
+                .Some(.Ok((decoded, consumed))) => {
+                    body_vec = decoded
+                    wire_len = head_end + consumed
+                },
+            }
+        } else {
+            if head.content_length > h.cfg.max_body_bytes {
+                h.c_payload_too_large.inc()
+                let er = err_json(413u16, "payload exceeds max size", true)
+                let date_s = http.format_date(std.sys.Clock.wall())
+                tx.clear()
+                http.write_response(mut tx, move er, std.bytes.of_str(date_s).view_of(), true, http.BodyMode.Full)
+                let _ = try std.sys.Net.send(c.fd, tx.view_of())
+                return false
+            }
+            wire_len = head_end + head.content_length
+            if c.rx.len() < wire_len {
+                return true
+            }
+        }
+
+        let rx_view = c.rx.view_of()
+        let wire = http.WireRequest {
+            head: head,
+            body: std.bytes.Span { off: head_end.to_u32(), len: if is_chunked { 0u32 } else { head.content_length.to_u32() } },
+        }
+        let body_slice: [u8] = if is_chunked {
+            body_vec.view_of()
+        } else {
+            rx_view[head_end..wire_len]
+        }
+        let close = !head.keep_alive
+        let resp = dispatch(mut h, wire, body_slice, rx_view)
+        let date_s = http.format_date(std.sys.Clock.wall())
+        let mode = if head.method == http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
+        tx.clear()
+        http.write_response(mut tx, move resp, std.bytes.of_str(date_s).view_of(), close, mode)
+        let _ = try std.sys.Net.send(c.fd, tx.view_of())
+        c.last_active_ms = tnow
+        if close { return false }
+
+        let next_rx = std.bytes.Bytes.with_capacity(4096u64)
+        if wire_len < rx_view.len {
+            next_rx.push_bytes(rx_view[wire_len..rx_view.len])
+        }
+        c.rx = next_rx
+        if c.rx.len() == 0u64 {
+            return true
+        }
+    }
+    true
+}
+
+priv fn close_conn(move c: ConnState) needs { std.sys.Net } {
+    let ConnState { fd, .. } = c
+    let _ = try std.sys.Net.shutdown_write(fd)
+    let _ = try std.sys.Net.close(move fd)
+}
+
+/// Start the Bloodgauge HTTP server with non-blocking multiplexed connections,
+/// persistent WAL storage, chunked decoding, metrics, rate limiting, and signal drain.
+pub fn run_server(cfg: ServerConfig) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio } {
+    bloodgauge.core.validate_bind_auth(cfg.host, cfg.admin_token, cfg.no_auth) catch {
+        bloodgauge.core.GaugeError.BadInput { msg } => {
+            std.sys.Stdio.eprintln("bloodgauge: $msg")
+            return 1u8
+        },
+        _ => return 1u8,
+    }
+    let sip_key = std.crypto.SipKey.random() catch { _ => std.crypto.SipKey.from_bytes([42u8; 16]) }
+    let t0 = now_ms()
+    let rps = if cfg.rate_limit_rps == 0u64 { 500u64 } else { cfg.rate_limit_rps }
+    let rl_cfg = ratelimit.Config { rate: ratelimit.Rate.per_second(rps), burst: rps * 2u64 }
+    let limiter = ratelimit.AtomicLimiter.new(rl_cfg)
+    let login_rl = ratelimit.AtomicLimiter.new(ratelimit.Config { rate: ratelimit.Rate.per_second(5u64), burst: 10u64 })
+
+    try {
+        provide { sql.sqlite.Open(cfg.db_path.clone(), sql.sqlite.OpenOptions {}) } {
+            bloodgauge.core.ensure_schema(t0, bloodgauge.core.new_project_key()?)?
+            let project_key = bloodgauge.core.get_default_project()?.public_key
+            let flags = bloodgauge.core.FlagEngine.new(sip_key)?
+            flags.reload()?
+            let batcher = bloodgauge.core.WriteBatcher.new(bloodgauge.core.BatcherConfig.defaults(), t0, sip_key)
+            let addr = parse_ipv4(cfg.host)
+            let listener = http.listen_on(addr, cfg.port)?
+            defer { let _ = try std.sys.Net.close(move listener) }
+            std.sys.Net.set_nonblocking(listener, true)?
+            let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+            defer { let _ = try std.sys.Signals.close(move signals) }
+
+            let reg = metrics.Registry.with_prefix("bloodgauge") catch { _ => metrics.Registry.new() }
+            let c_req = reg.counter("http_requests_total", "Total HTTP requests handled") catch { _ => metrics.Counter.new() }
+            let c_in = reg.counter("events_enqueued_total", "Total events accepted into write batcher") catch { _ => metrics.Counter.new() }
+            let c_fl = reg.counter("events_flushed_total", "Total events flushed to SQLite") catch { _ => metrics.Counter.new() }
+            let c_dd = reg.counter("events_deduped_total", "Total duplicate event_uuids ignored") catch { _ => metrics.Counter.new() }
+            let c_rl = reg.counter("rate_limited_total", "Total requests rejected with 429") catch { _ => metrics.Counter.new() }
+            let c_tl = reg.counter("payload_too_large_total", "Total requests rejected with 413") catch { _ => metrics.Counter.new() }
+            let g_q = reg.gauge("queue_depth", "Current buffered write batcher depth") catch { _ => metrics.Gauge.new() }
+            let handler = GaugeHandler {
+                cfg: cfg.clone(),
+                batcher: move batcher,
+                flags: move flags,
+                sip_key: sip_key,
+                limiter: limiter,
+                login_limiter: login_rl,
+                registry: reg,
+                c_requests: c_req,
+                c_events_in: c_in,
+                c_events_flushed: c_fl,
+                c_events_deduped: c_dd,
+                c_rate_limited: c_rl,
+                c_payload_too_large: c_tl,
+                g_queue_depth: g_q,
+                last_prune_ms: t0,
+                last_flag_reload_ms: t0,
+                save_failed: false,
+                last_save_log_ms: 0i64,
+                dropped_events: 0u64,
+            }
+            defer { GaugeHandler.close(move handler) }
+
+            let conns: Vec<ConnState> = Vec.new_linear<ConnState>()
+            defer {
+                Vec.drain_with(move conns) { move c =>
+                    close_conn(move c)
+                }
+            }
+
+            std.sys.Stdio.eprintln("bloodgauge listening on http://${cfg.host}:${cfg.port} (db: ${cfg.db_path})")
+            std.sys.Stdio.eprintln("bloodgauge project key: ${project_key}")
+            if project_key == bloodgauge.core.DEFAULT_PROJECT_KEY {
+                std.sys.Stdio.eprintln("bloodgauge: warning: this database uses the old shared project key, which is the same on every old install")
+            }
+            if cfg.admin_token.trim().is_empty() {
+                std.sys.Stdio.eprintln("bloodgauge: warning: --no-auth is on, so anyone who can reach this port can read all data and change flags")
+            }
+
+            while true {
+                if (std.sys.Signals.try_recv(signals)?) is .Some(_) {
+                    break
+                }
+                let tnow = now_ms()
+                let did_work = false
+
+                // Drain all pending accepts without blocking.
+                while true {
+                    match (try std.sys.Net.accept_nonblocking(listener)) {
+                        .Ok(fd) => {
+                            let _ = try std.sys.Net.set_nonblocking(fd, true)
+                            if conns.len() >= 512u64 {
+                                let _ = try std.sys.Net.close(move fd)
+                            } else {
+                                conns.push_linear(ConnState {
+                                    fd: move fd,
+                                    rx: std.bytes.Bytes.with_capacity(4096u64),
+                                    last_active_ms: tnow,
+                                })
+                                did_work = true
+                            }
+                        },
+                        .Err(_) => break,
+                    }
+                }
+
+                // Step every active connection without blocking so keep-alive sockets never stall peers.
+                let n = conns.len()
+                let next_conns: Vec<ConnState> = Vec.new_linear<ConnState>()
+                for _i in 0..n {
+                    let c = match (try conns.pop_linear()) {
+                        .Ok(item) => item,
+                        .Err(_) => break,
+                    }
+                    let keep = step_conn(mut handler, mut c, tnow)
+                    if keep {
+                        next_conns.push_linear(move c)
+                    } else {
+                        close_conn(move c)
+                        did_work = true
+                    }
+                }
+                Vec.drain_with(move next_conns) { move item =>
+                    conns.push_linear(move item)
+                }
+
+                flush_if_needed(mut handler, false)
+                if handler.save_failed && (tnow - handler.last_save_log_ms) >= 10_000i64 {
+                    std.sys.Stdio.eprintln("bloodgauge: could not save events to the database, trying again (${handler.batcher.depth()} waiting)")
+                    handler.last_save_log_ms = tnow
+                    handler.save_failed = false
+                }
+                if handler.dropped_events > 0u64 {
+                    std.sys.Stdio.eprintln("bloodgauge: dropped ${handler.dropped_events} events with an unknown project key")
+                    handler.dropped_events = 0u64
+                }
+                if (tnow - handler.last_flag_reload_ms) >= 1_000i64 {
+                    let _ = try handler.flags.reload()
+                    handler.last_flag_reload_ms = tnow
+                }
+                if !did_work {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000i64 })
+                }
+            }
+
+            // Final crash-safe drain after SIGINT/SIGTERM
+            let stats = handler.batcher.drain(now_ms())?
+            std.sys.Stdio.eprintln("bloodgauge drained ${stats.flushed} buffered events (${stats.inserted} inserted, ${stats.deduped} deduped)")
+            0u8
+        }
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("bloodgauge server error")
+            1u8
+        },
+    }
+}

@@ -1,0 +1,303 @@
+namespace bloodgauge.core
+
+/// Cache-backed feature flags engine with in-memory flag registry for zero-SQLite evals.
+pub struct FlagEngine {
+    pub cache: cache.Cache<str, FeatureFlag>
+    pub keys: Vec<str>
+    pub sip_key: std.crypto.SipKey
+}
+
+pub fn FlagEngine.new(sip_key: std.crypto.SipKey) -> FlagEngine fails { GaugeError } {
+    let cfg = cache.Config { max_entries: 4096u64, max_weight: 0u64, policy: cache.Policy.Lru, ttl_ns: 0u64 }
+    let c = cache.Cache.new<str, FeatureFlag>(cfg) catch { _ => fail GaugeError.Db { msg: "flag cache init failed" } }
+    FlagEngine { cache: c, keys: Vec.new<str>(), sip_key: sip_key }
+}
+
+/// Validate flag_key characters ([A-Za-z0-9._-], 1..=128 bytes).
+pub fn is_valid_flag_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 128u64 {
+        return false
+    }
+    let raw = std.bytes.of_str(key)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        let is_az = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let is_09 = b >= 48u8 && b <= 57u8
+        let is_sym = b == 95u8 || b == 45u8 || b == 46u8
+        if !is_az && !is_09 && !is_sym {
+            return false
+        }
+    }
+    true
+}
+
+/// Validate filters_json syntax and allowed operators (fails closed).
+pub fn validate_filters_json(filters_json: str) -> () fails { GaugeError } {
+    let trimmed = filters_json.trim()
+    if trimmed.is_empty() || trimmed == "[]" || trimmed == "null" {
+        return ()
+    }
+    let filters = std.json.decode<Vec<FlagFilter>>(trimmed) catch {
+        std.json.Bad { .. } => fail GaugeError.BadInput { msg: "invalid filters_json array" }
+    }
+    for f in filters {
+        let op = f.op.lower()
+        let ok = op == "equals" || op == "exact" || op == "eq" || op == "=" || op == "contains" || op == "in"
+        if !ok {
+            fail GaugeError.BadInput { msg: "unsupported flag filter operator" }
+        }
+        if f.key.trim().is_empty() {
+            fail GaugeError.BadInput { msg: "flag filter key cannot be empty" }
+        }
+    }
+    ()
+}
+
+/// Warm cache and in-memory key registry with all flags from SQLite.
+/// The server calls this once a second, so flags changed by `bloodgauge mcp` reach live traffic.
+/// Reads first and clears after, so a failed read keeps the flags that are in memory.
+pub fn FlagEngine.reload(mut fe: FlagEngine) -> () needs { sql.Db } fails { sql.Error } {
+    let rows = list_flags_db()?
+    fe.cache.clear()
+    fe.keys.clear()
+    for f in rows {
+        let key = f.flag_key.clone()
+        fe.keys.push(key.clone())
+        let _ = fe.cache.put(move key, f.clone())
+    }
+    ()
+}
+
+/// Evaluate a single flag deterministically without hitting SQLite.
+pub fn FlagEngine.eval_one(f: FeatureFlag, ctx: FlagEvalContext, sip_key: std.crypto.SipKey) -> bool {
+    if !f.enabled { return false }
+    if !matches_filters(f.filters_json, ctx.props_json, sip_key) {
+        return false
+    }
+    if f.rollout_pct == 0u64 { return false }
+    if f.rollout_pct >= 100u64 { return true }
+    flag_bucket(f.flag_key, ctx.distinct_id) < f.rollout_pct
+}
+
+/// Evaluate all cached flags from memory without hitting SQLite.
+/// Returns PostHog-shaped JSON: {"featureFlags":{...},"featureFlagPayloads":{...}}.
+pub fn FlagEngine.eval_cached_json(mut fe: FlagEngine, ctx: FlagEvalContext) -> str {
+    let ff = std.bytes.Bytes.new()
+    let payloads = std.bytes.Bytes.new()
+    ff.push_byte(123u8)
+    payloads.push_byte(123u8)
+    let first_f = true
+    let first_p = true
+    let sip_key = fe.sip_key
+    for i in 0..fe.keys.len() {
+        let key = fe.keys[i].clone()
+        let f = match fe.cache.get(key) {
+            .Some(cached) => cached,
+            .None => continue,
+        }
+        let enabled = FlagEngine.eval_one(f.clone(), ctx.clone(), sip_key)
+        if !first_f { ff.push_byte(44u8) }
+        first_f = false
+        std.json.push_str_with(mut ff, f.flag_key, std.json.PutStrOptions {})
+        ff.push_str(if enabled { ":true" } else { ":false" })
+        if enabled && !f.payload_json.is_empty() && f.payload_json != "null" {
+            if !first_p { payloads.push_byte(44u8) }
+            first_p = false
+            std.json.push_str_with(mut payloads, f.flag_key, std.json.PutStrOptions {})
+            payloads.push_byte(58u8)
+            std.json.push_str_with(mut payloads, f.payload_json, std.json.PutStrOptions {})
+        }
+    }
+    ff.push_byte(125u8)
+    payloads.push_byte(125u8)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"featureFlags\":")
+    out.push_bytes(ff.view_of())
+    out.push_str(",\"featureFlagPayloads\":")
+    out.push_bytes(payloads.view_of())
+    out.push_str(",\"errorsWhileComputingFlags\":false}")
+    out.to_str() catch { std.Malformed { .. } => "{\"featureFlags\":{},\"featureFlagPayloads\":{},\"errorsWhileComputingFlags\":false}" }
+}
+
+/// Evaluate an explicit slice of flags (used by benchmarks and unit tests).
+pub fn FlagEngine.eval_all_json(mut fe: FlagEngine, flags: [FeatureFlag], ctx: FlagEvalContext) -> str {
+    let ff = std.bytes.Bytes.new()
+    let payloads = std.bytes.Bytes.new()
+    ff.push_byte(123u8)
+    payloads.push_byte(123u8)
+    let first_f = true
+    let first_p = true
+    let sip_key = fe.sip_key
+    for i in 0..flags.len {
+        let f = match fe.cache.get(flags[i].flag_key) {
+            .Some(cached) => cached,
+            .None => {
+                let copy_f = flags[i].clone()
+                let _ = fe.cache.put(copy_f.flag_key.clone(), copy_f.clone())
+                copy_f
+            },
+        }
+        let enabled = FlagEngine.eval_one(f.clone(), ctx.clone(), sip_key)
+        if !first_f { ff.push_byte(44u8) }
+        first_f = false
+        std.json.push_str_with(mut ff, f.flag_key, std.json.PutStrOptions {})
+        ff.push_str(if enabled { ":true" } else { ":false" })
+        if enabled && !f.payload_json.is_empty() && f.payload_json != "null" {
+            if !first_p { payloads.push_byte(44u8) }
+            first_p = false
+            std.json.push_str_with(mut payloads, f.flag_key, std.json.PutStrOptions {})
+            payloads.push_byte(58u8)
+            std.json.push_str_with(mut payloads, f.payload_json, std.json.PutStrOptions {})
+        }
+    }
+    ff.push_byte(125u8)
+    payloads.push_byte(125u8)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"featureFlags\":")
+    out.push_bytes(ff.view_of())
+    out.push_str(",\"featureFlagPayloads\":")
+    out.push_bytes(payloads.view_of())
+    out.push_str(",\"errorsWhileComputingFlags\":false}")
+    out.to_str() catch { std.Malformed { .. } => "{\"featureFlags\":{},\"featureFlagPayloads\":{},\"errorsWhileComputingFlags\":false}" }
+}
+
+pub fn FlagEngine.invalidate(mut fe: FlagEngine, flag_key: str) {
+    let _ = fe.cache.remove(flag_key)
+    let next_keys = Vec.with_capacity<str>(fe.keys.len())
+    for i in 0..fe.keys.len() {
+        if fe.keys[i] != flag_key {
+            next_keys.push(fe.keys[i].clone())
+        }
+    }
+    fe.keys = next_keys
+}
+
+pub fn FlagEngine.put_cached(mut fe: FlagEngine, f: FeatureFlag) {
+    let key = f.flag_key.clone()
+    let found = false
+    for i in 0..fe.keys.len() {
+        if fe.keys[i] == key {
+            found = true
+            break
+        }
+    }
+    if !found {
+        fe.keys.push(key.clone())
+    }
+    let _ = fe.cache.put(move key, f.clone())
+}
+
+/// Evaluate simple property filters (equals, contains, in) against a JSON properties object.
+/// Fails closed (returns false) on invalid filters_json or unknown operator.
+pub fn matches_filters(filters_json: str, props_json: str, sip_key: std.crypto.SipKey) -> bool {
+    let trimmed = filters_json.trim()
+    if trimmed.is_empty() || trimmed == "[]" || trimmed == "null" {
+        return true
+    }
+    let filters = std.json.decode<Vec<FlagFilter>>(trimmed) catch { std.json.Bad { .. } => return false }
+    if filters.is_empty() { return true }
+    let props = parse_json_object_raw(props_json, sip_key) catch { _ => std.SecureMap.with_key<str, str>(sip_key) }
+    for f in filters {
+        let actual = raw_map_str(props, f.key).lower()
+        let target = f.value.lower()
+        let op = f.op.lower()
+        if op == "equals" || op == "exact" || op == "eq" || op == "=" {
+            if actual != target { return false }
+        } else if op == "contains" {
+            if !actual.contains(target) { return false }
+        } else if op == "in" {
+            let parts = target.split(",")
+            let matched = false
+            for p in parts {
+                if actual == p.trim() {
+                    matched = true
+                    break
+                }
+            }
+            if !matched { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn flag_from_row(r: FlagDbRow) -> FeatureFlag {
+    FeatureFlag {
+        flag_key: r.flag_key.clone(),
+        enabled: r.enabled != 0i64,
+        rollout_pct: if r.rollout_pct < 0i64 { 0u64 } else if r.rollout_pct > 100i64 { 100u64 } else { r.rollout_pct.to_u64() },
+        filters_json: r.filters_json.clone(),
+        payload_json: r.payload_json.clone(),
+        updated_at: r.updated_at,
+    }
+}
+
+/// List all feature flags from SQLite.
+pub fn list_flags_db() -> Vec<FeatureFlag> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<FlagDbRow>(
+        "SELECT flag_key, enabled, rollout_pct, filters_json, payload_json, updated_at FROM feature_flags ORDER BY flag_key",
+        [],
+    )?
+    let out = Vec.with_capacity<FeatureFlag>(rows.len())
+    for r in rows {
+        out.push(flag_from_row(r))
+    }
+    out
+}
+
+/// Upsert a feature flag in SQLite with strict flag_key and filters_json validation.
+/// `.None` keeps the stored value of an existing flag. A new flag starts at 100%, no filters, no payload.
+pub fn upsert_flag_db(
+    project_id: i64,
+    flag_key: str,
+    enabled: bool,
+    rollout_pct: Option<u64>,
+    filters_json: Option<str>,
+    payload_json: Option<str>,
+    now_ms: i64,
+) -> FeatureFlag needs { sql.Db } fails { sql.Error, GaugeError } {
+    let key = flag_key.trim().clone()
+    if !is_valid_flag_key(key) {
+        fail GaugeError.BadInput { msg: "flag_key must match [A-Za-z0-9._-]+ (1..128 chars)" }
+    }
+    let pct = match rollout_pct {
+        .Some(p) => sql.int((if p > 100u64 { 100u64 } else { p }).to_i64()),
+        .None => sql.null(),
+    }
+    let fj = match filters_json {
+        .Some(f) => {
+            let text = if f.trim().is_empty() { "[]" } else { f.clone() }
+            validate_filters_json(text)?
+            sql.text(text)
+        },
+        .None => sql.null(),
+    }
+    let pj = match payload_json {
+        .Some(p) => sql.text(if p.trim().is_empty() { "null" } else { p.clone() }),
+        .None => sql.null(),
+    }
+    // One statement, so a second process cannot change the flag between a read and this write.
+    let row = sql.returning_one<FlagDbRow>(
+        "INSERT INTO feature_flags(project_id, flag_key, enabled, rollout_pct, filters_json, payload_json, updated_at) VALUES (?, ?, ?, COALESCE(?, 100), COALESCE(?, '[]'), COALESCE(?, 'null'), ?) ON CONFLICT(flag_key) DO UPDATE SET enabled = excluded.enabled, rollout_pct = COALESCE(?, feature_flags.rollout_pct), filters_json = COALESCE(?, feature_flags.filters_json), payload_json = COALESCE(?, feature_flags.payload_json), updated_at = excluded.updated_at RETURNING flag_key, enabled, rollout_pct, filters_json, payload_json, updated_at",
+        [
+            sql.int(project_id),
+            sql.text(key),
+            sql.int(if enabled { 1i64 } else { 0i64 }),
+            pct.clone(),
+            fj.clone(),
+            pj.clone(),
+            sql.int(now_ms),
+            pct,
+            fj,
+            pj,
+        ],
+    )?
+    flag_from_row(row)
+}
+
+/// Delete a feature flag from SQLite.
+pub fn delete_flag_db(flag_key: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = sql.exec("DELETE FROM feature_flags WHERE flag_key = ?", [sql.text(flag_key)])?
+    n > 0i64
+}

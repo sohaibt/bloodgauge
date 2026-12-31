@@ -1,0 +1,482 @@
+namespace bloodgauge.core
+
+/// Decompress gzip payload safely with an explicit output size cap.
+pub fn maybe_gunzip(body: [u8], content_encoding: str, max_out: u64) -> Vec<u8> fails { GaugeError } {
+    let is_gz_header = std.text.contains(content_encoding.lower(), "gzip")
+    let is_gz_magic = body.len >= 2u64 && body[0] == 0x1fu8 && body[1] == 0x8bu8
+    if !is_gz_header && !is_gz_magic {
+        let out = Vec.with_capacity<u8>(body.len)
+        for i in 0..body.len {
+            out.push(body[i])
+        }
+        return out
+    }
+    let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: max_out })
+    let out = Vec.new<u8>()
+    let step = if max_out < 65536u64 { max_out } else { 65536u64 }
+    let offset = 0u64
+    while offset < body.len {
+        let end = if offset + step < body.len { offset + step } else { body.len }
+        let chunk = body[offset..end]
+        let (consumed, _) = dec.push_bounded(chunk, max_out, mut out) catch {
+            std.compress.gzip.Error.OutputTooLarge => fail GaugeError.PayloadTooLarge { len: max_out + 1u64, max: max_out },
+            _ => fail GaugeError.BadInput { msg: "invalid gzip payload" },
+        }
+        if out.len() > max_out {
+            fail GaugeError.PayloadTooLarge { len: out.len(), max: max_out }
+        }
+        offset += if consumed > 0u64 { consumed } else { chunk.len }
+    }
+    if !dec.is_finished() {
+        let _ = dec.finish(mut out) catch {
+            std.compress.gzip.Error.OutputTooLarge => fail GaugeError.PayloadTooLarge { len: max_out + 1u64, max: max_out },
+            _ => fail GaugeError.BadInput { msg: "truncated or corrupt gzip payload" },
+        }
+    }
+    out
+}
+
+/// Simple percent-decoding for application/x-www-form-urlencoded values.
+priv fn hex_val(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i64() }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8 + 10u8).to_i64() }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8 + 10u8).to_i64() }
+    -1i64
+}
+
+pub fn url_decode(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b == 43u8 {
+            out.push_byte(32u8)
+            i += 1u64
+        } else if b == 37u8 && i + 2u64 < raw.len() {
+            let hi = hex_val(raw[i + 1u64])
+            let lo = hex_val(raw[i + 2u64])
+            if hi >= 0i64 && lo >= 0i64 {
+                out.push_byte(((hi << 4i64) | lo).to_u8())
+                i += 3u64
+            } else {
+                out.push_byte(b)
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Decode PostHog base64 form body (`data=<base64>&compression=...`) or raw base64 JSON.
+pub fn unwrap_posthog_body(raw_bytes: [u8], content_encoding: str, content_type: str, query: str, max_out: u64) -> str fails { GaugeError } {
+    let unzipped = maybe_gunzip(raw_bytes, content_encoding, max_out)?
+    let text = std.text.from_utf8_slice(unzipped.view_of()) catch { std.Malformed { .. } => fail GaugeError.BadInput { msg: "payload is not valid UTF-8" }
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        fail GaugeError.BadInput { msg: "empty request body" }
+    }
+    if trimmed.starts_with("{") || trimmed.starts_with("[") {
+        return trimmed.clone()
+    }
+    let ct_lower = content_type.lower()
+    let is_form = std.text.contains(ct_lower, "application/x-www-form-urlencoded") || trimmed.starts_with("data=")
+    if is_form {
+        let parts = trimmed.split("&")
+        for p in parts {
+            let eq = p.find("=") catch { std.NotFound { .. } => continue }
+            let k = p[0..eq].trim()
+            if k == "data" {
+                let encoded = url_decode(p[(eq + 1u64)..p.len()].trim())
+                if encoded.starts_with("{") || encoded.starts_with("[") {
+                    return encoded
+                }
+                let decoded = std.enc.base64_decode_vec(std.bytes.of_str(encoded).view_of(), std.enc.Base64.Standard) catch { std.Malformed { .. } => fail GaugeError.BadInput { msg: "invalid base64 data field" }
+                }
+                let dec_text = maybe_gunzip(decoded.view_of(), "", max_out)?
+                return std.text.from_utf8_slice(dec_text.view_of()) catch { std.Malformed { .. } => fail GaugeError.BadInput { msg: "decoded base64 payload is not valid UTF-8" }
+                }
+            }
+        }
+        fail GaugeError.BadInput { msg: "missing data field in form payload" }
+    }
+    if std.text.contains(query, "compression=base64") {
+        let decoded = std.enc.base64_decode_vec(std.bytes.of_str(trimmed).view_of(), std.enc.Base64.Standard) catch { std.Malformed { .. } => fail GaugeError.BadInput { msg: "invalid base64 body" }
+        }
+        let dec_text = maybe_gunzip(decoded.view_of(), "", max_out)?
+        return std.text.from_utf8_slice(dec_text.view_of()) catch { std.Malformed { .. } => fail GaugeError.BadInput { msg: "decoded base64 body is not valid UTF-8" }
+        }
+    }
+    let decoded = std.enc.base64_decode_vec(std.bytes.of_str(trimmed).view_of(), std.enc.Base64.Standard) catch { std.Malformed { .. } => fail GaugeError.BadInput { msg: "expected JSON or base64 payload" }
+    }
+    std.text.from_utf8_slice(decoded.view_of()) catch { std.Malformed { .. } => fail GaugeError.BadInput { msg: "decoded payload is not valid UTF-8" }
+    }
+}
+
+/// Skip ASCII whitespace inside a JSON byte slice.
+priv fn skip_ws(b: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < b.len {
+        let c = b[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Find the end offset (exclusive) of a JSON value starting at `pos`.
+priv fn json_value_end(b: [u8], pos: u64) -> u64 fails { GaugeError } {
+    let i = skip_ws(b, pos)
+    if i >= b.len { fail GaugeError.BadInput { msg: "unexpected end of JSON" } }
+    let first = b[i]
+    if first == 34u8 {
+        i += 1u64
+        while i < b.len {
+            let c = b[i]
+            if c == 92u8 {
+                i += 2u64
+            } else if c == 34u8 {
+                return i + 1u64
+            } else {
+                i += 1u64
+            }
+        }
+        fail GaugeError.BadInput { msg: "unterminated JSON string" }
+    }
+    if first == 123u8 || first == 91u8 {
+        let depth = 0i64
+        let in_str = false
+        while i < b.len {
+            let c = b[i]
+            if in_str {
+                if c == 92u8 {
+                    i += 2u64
+                    continue
+                }
+                if c == 34u8 {
+                    in_str = false
+                }
+            } else {
+                if c == 34u8 {
+                    in_str = true
+                } else if c == 123u8 || c == 91u8 {
+                    depth += 1i64
+                } else if c == 125u8 || c == 93u8 {
+                    depth -= 1i64
+                    if depth == 0i64 {
+                        return i + 1u64
+                    }
+                }
+            }
+            i += 1u64
+        }
+        fail GaugeError.BadInput { msg: "unterminated JSON object/array" }
+    }
+    while i < b.len {
+        let c = b[i]
+        if c == 44u8 || c == 125u8 || c == 93u8 || c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            return i
+        }
+        i += 1u64
+    }
+    i
+}
+
+/// Decode a JSON string literal slice into a plain string.
+priv fn unquote_json_str(raw: [u8]) -> str fails { GaugeError } {
+    let s = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail GaugeError.BadInput { msg: "invalid UTF-8 in JSON string" }
+    }
+    std.json.decode<str>(s) catch { std.json.Bad { .. } => fail GaugeError.BadInput { msg: "invalid JSON string escape" }
+    }
+}
+
+/// Parse a top-level JSON object into a SecureMap<str, str> of field -> raw JSON value.
+/// Uses std.SecureMap to prevent HashDoS attacks on untrusted HTTP/JSON keys.
+pub fn parse_json_object_raw(json_str: str, sip_key: std.crypto.SipKey) -> std.SecureMap<str, str> fails { GaugeError } {
+    let out = std.SecureMap.with_key<str, str>(sip_key)
+    let b = std.bytes.of_str(json_str)
+    let slice = b.view_of()
+    let i = skip_ws(slice, 0u64)
+    if i >= slice.len || slice[i] != 123u8 {
+        fail GaugeError.BadInput { msg: "expected JSON object" }
+    }
+    i += 1u64
+    while i < slice.len {
+        i = skip_ws(slice, i)
+        if i >= slice.len { fail GaugeError.BadInput { msg: "unterminated JSON object" } }
+        if slice[i] == 125u8 {
+            return out
+        }
+        if slice[i] != 34u8 {
+            fail GaugeError.BadInput { msg: "expected string key in JSON object" }
+        }
+        let key_end = json_value_end(slice, i)?
+        let key = unquote_json_str(slice[i..key_end])?
+        i = skip_ws(slice, key_end)
+        if i >= slice.len || slice[i] != 58u8 {
+            fail GaugeError.BadInput { msg: "expected ':' after JSON key" }
+        }
+        i = skip_ws(slice, i + 1u64)
+        let val_end = json_value_end(slice, i)?
+        let val = std.text.from_utf8_slice(slice[i..val_end]) catch { std.Malformed { .. } => fail GaugeError.BadInput { msg: "invalid UTF-8 in JSON value" }
+        }
+        out.insert(move key, move val)
+        i = skip_ws(slice, val_end)
+        if i < slice.len && slice[i] == 44u8 {
+            i += 1u64
+        } else if i < slice.len && slice[i] == 125u8 {
+            return out
+        } else {
+            fail GaugeError.BadInput { msg: "expected ',' or '}' in JSON object" }
+        }
+    }
+    fail GaugeError.BadInput { msg: "unterminated JSON object" }
+}
+
+/// Split a JSON array string into raw JSON element strings.
+pub fn parse_json_array_raw(json_str: str) -> Vec<str> fails { GaugeError } {
+    let out = Vec.new<str>()
+    let b = std.bytes.of_str(json_str)
+    let slice = b.view_of()
+    let i = skip_ws(slice, 0u64)
+    if i >= slice.len || slice[i] != 91u8 {
+        fail GaugeError.BadInput { msg: "expected JSON array" }
+    }
+    i += 1u64
+    while i < slice.len {
+        i = skip_ws(slice, i)
+        if i >= slice.len { fail GaugeError.BadInput { msg: "unterminated JSON array" } }
+        if slice[i] == 93u8 {
+            return out
+        }
+        let val_end = json_value_end(slice, i)?
+        let val = std.text.from_utf8_slice(slice[i..val_end]) catch { std.Malformed { .. } => fail GaugeError.BadInput { msg: "invalid UTF-8 in JSON array element" }
+        }
+        out.push(move val)
+        i = skip_ws(slice, val_end)
+        if i < slice.len && slice[i] == 44u8 {
+            i += 1u64
+        } else if i < slice.len && slice[i] == 93u8 {
+            return out
+        } else {
+            fail GaugeError.BadInput { msg: "expected ',' or ']' in JSON array" }
+        }
+    }
+    fail GaugeError.BadInput { msg: "unterminated JSON array" }
+}
+
+/// Helper to read a string field from a raw SecureMap object.
+pub fn raw_map_str(m: std.SecureMap<str, str>, key: str) -> str {
+    let raw = m.get_cloned(key) ?? return ""
+    let trimmed = raw.trim()
+    if trimmed.starts_with("\"") {
+        return std.json.decode<str>(trimmed) catch { std.json.Bad { .. } => "" }
+    }
+    if trimmed == "null" { return "" }
+    trimmed.clone()
+}
+
+/// Helper to read a raw JSON object field (defaults to "{}").
+pub fn raw_map_obj(m: std.SecureMap<str, str>, key: str) -> str {
+    let raw = m.get_cloned(key) ?? return "{}"
+    let trimmed = raw.trim()
+    if trimmed.starts_with("{") { return trimmed.clone() }
+    "{}"
+}
+
+/// Parse an ISO-8601/RFC-3339 timestamp string or integer ms string into epoch ms.
+pub fn parse_ts_ms(raw: str, fallback_ms: i64) -> i64 {
+    let t = raw.trim()
+    if t.is_empty() || t == "null" { return fallback_ms }
+    let s = if t.starts_with("\"") {
+        std.json.decode<str>(t) catch { std.json.Bad { .. } => return fallback_ms }
+    } else {
+        t.clone()
+    }
+    let parsed_int = std.num.parse_i64(s) catch { _ => -1i64 }
+    if parsed_int > 0i64 {
+        // Heuristic: seconds vs milliseconds
+        if parsed_int < 100000000000i64 {
+            return parsed_int * 1000i64
+        }
+        return parsed_int
+    }
+    let ts = std.time.parse_rfc3339(s) catch { _ => return fallback_ms }
+    ts.ns / 1_000_000i64
+}
+
+/// Normalize one PostHog event JSON object into an IngestEvent.
+pub fn parse_single_event(event_json: str, default_api_key: str, now_ms: i64, seq: u64, sip_key: std.crypto.SipKey) -> IngestEvent fails { GaugeError } {
+    let m = parse_json_object_raw(event_json, sip_key)?
+    let api_key = raw_map_str(m, "api_key")
+    if api_key.is_empty() {
+        api_key = raw_map_str(m, "token")
+    }
+    if api_key.is_empty() {
+        api_key = default_api_key.clone()
+    }
+    let event_name = raw_map_str(m, "event")
+    if event_name.is_empty() {
+        fail GaugeError.BadInput { msg: "event field is required" }
+    }
+    let props_json = raw_map_obj(m, "properties")
+    let props = parse_json_object_raw(props_json, sip_key) catch { _ => std.SecureMap.with_key<str, str>(sip_key) }
+    if api_key.is_empty() {
+        api_key = raw_map_str(props, "token")
+    }
+    let distinct_id = raw_map_str(m, "distinct_id")
+    if distinct_id.is_empty() {
+        distinct_id = raw_map_str(props, "distinct_id")
+    }
+    if distinct_id.is_empty() {
+        fail GaugeError.BadInput { msg: "distinct_id is required" }
+    }
+    let anon_distinct_id = raw_map_str(props, "$$anon_distinct_id")
+    let set_json = raw_map_obj(m, "$$set")
+    if set_json == "{}" {
+        set_json = raw_map_obj(props, "$$set")
+    }
+    let set_once_json = raw_map_obj(m, "$$set_once")
+    if set_once_json == "{}" {
+        set_once_json = raw_map_obj(props, "$$set_once")
+    }
+    let ts_raw = m.get_cloned("timestamp") ?? ""
+    let ts_ms = parse_ts_ms(ts_raw, now_ms)
+    let event_uuid = raw_map_str(m, "uuid")
+    if event_uuid.is_empty() {
+        event_uuid = raw_map_str(m, "event_uuid")
+    }
+    if event_uuid.is_empty() {
+        event_uuid = generate_event_uuid(seq, ts_ms, distinct_id, event_name)
+    }
+    IngestEvent {
+        event_uuid: event_uuid,
+        api_key: api_key,
+        event_name: strip_control_chars(event_name),
+        distinct_id: distinct_id,
+        anon_distinct_id: anon_distinct_id,
+        ts_ms: ts_ms,
+        props_json: props_json,
+        set_json: set_json,
+        set_once_json: set_once_json,
+    }
+}
+
+/// Decode a PostHog /capture/, /e/, /batch/, or /identify JSON body into a batch of events.
+/// Handles single object, `{ "api_key": "...", "batch": [...] }`, and bare JSON array `[...]`.
+pub fn decode_posthog_payload(json_str: str, now_ms: i64, seq_start: u64, is_identify_route: bool, sip_key: std.crypto.SipKey) -> DecodeBatchResult fails { GaugeError } {
+    let trimmed = json_str.trim()
+    if trimmed.starts_with("[") {
+        let items = parse_json_array_raw(trimmed)?
+        if items.len() > 1000u64 {
+            fail GaugeError.BadInput { msg: "batch exceeds 1000 events limit" }
+        }
+        let events = Vec.with_capacity<IngestEvent>(items.len())
+        let seq = seq_start
+        for item in items {
+            let ev = parse_single_event(item, "", now_ms, seq, sip_key)?
+            events.push(move ev)
+            seq += 1u64
+        }
+        let key = if events.len() > 0u64 { events[0].api_key.clone() } else { "" }
+        return DecodeBatchResult { api_key: key, events: events }
+    }
+    let m = parse_json_object_raw(trimmed, sip_key)?
+    let api_key = raw_map_str(m, "api_key")
+    if api_key.is_empty() {
+        api_key = raw_map_str(m, "token")
+    }
+    if m.contains("batch") {
+        let batch_raw = m.get_cloned("batch") ?? "[]"
+        let items = parse_json_array_raw(batch_raw)?
+        if items.len() > 1000u64 {
+            fail GaugeError.BadInput { msg: "batch exceeds 1000 events limit" }
+        }
+        let events = Vec.with_capacity<IngestEvent>(items.len())
+        let seq = seq_start
+        for item in items {
+            let ev = parse_single_event(item, api_key, now_ms, seq, sip_key)?
+            events.push(move ev)
+            seq += 1u64
+        }
+        return DecodeBatchResult { api_key: api_key, events: events }
+    }
+    if is_identify_route && !m.contains("event") {
+        let distinct_id = raw_map_str(m, "distinct_id")
+        if distinct_id.is_empty() {
+            fail GaugeError.BadInput { msg: "distinct_id is required for /identify" }
+        }
+        let anon = raw_map_str(m, "$$anon_distinct_id")
+        let props_json = raw_map_obj(m, "properties")
+        let set_json = raw_map_obj(m, "$$set")
+        let set_once_json = raw_map_obj(m, "$$set_once")
+        let ts_raw = m.get_cloned("timestamp") ?? ""
+        let ts_ms = parse_ts_ms(ts_raw, now_ms)
+        let uuid = raw_map_str(m, "uuid")
+        if uuid.is_empty() {
+            uuid = generate_event_uuid(seq_start, ts_ms, distinct_id, "$$identify")
+        }
+        let ev = IngestEvent {
+            event_uuid: uuid,
+            api_key: api_key.clone(),
+            event_name: "$$identify",
+            distinct_id: distinct_id,
+            anon_distinct_id: anon,
+            ts_ms: ts_ms,
+            props_json: props_json,
+            set_json: set_json,
+            set_once_json: set_once_json,
+        }
+        return DecodeBatchResult { api_key: api_key, events: [ev] }
+    }
+    let ev = parse_single_event(trimmed, api_key, now_ms, seq_start, sip_key)?
+    let out_key = if !api_key.is_empty() { api_key } else { ev.api_key.clone() }
+    DecodeBatchResult { api_key: out_key, events: [ev] }
+}
+
+/// Merge JSON objects `base` and `overlay` (overwrite=true for $$set, false for $$set_once).
+/// Uses std.SecureMap for all keys.
+pub fn merge_props_json(base_json: str, overlay_json: str, overwrite: bool, sip_key: std.crypto.SipKey) -> str {
+    if overlay_json.trim() == "{}" || overlay_json.trim().is_empty() {
+        return if base_json.trim().is_empty() { "{}" } else { base_json.clone() }
+    }
+    let base = parse_json_object_raw(base_json, sip_key) catch { _ => std.SecureMap.with_key<str, str>(sip_key) }
+    let overlay = parse_json_object_raw(overlay_json, sip_key) catch { _ => return base_json.clone() }
+    let changed = false
+    let keys = Vec.new<str>()
+    let vals = Vec.new<str>()
+    overlay.for_each { k, v =>
+        if overwrite || !base.contains(k) {
+            keys.push(k.clone())
+            vals.push(v.clone())
+            changed = true
+        }
+    }
+    if !changed {
+        return if base_json.trim().is_empty() { "{}" } else { base_json.clone() }
+    }
+    for i in 0..keys.len() {
+        base.insert(keys[i].clone(), vals[i].clone())
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let first = true
+    base.for_each { k, v =>
+        if !first {
+            out.push_byte(44u8)
+        }
+        first = false
+        std.json.push_str_with(mut out, k, std.json.PutStrOptions {})
+        out.push_byte(58u8)
+        out.push_str(v)
+    }
+    out.push_byte(125u8)
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}

@@ -1,0 +1,156 @@
+namespace bloodgauge.core
+
+/// Constant-time comparison of two secret tokens or byte strings.
+pub fn constant_time_token_eq(expected: str, provided: str) -> bool {
+    if expected.is_empty() || provided.is_empty() {
+        return false
+    }
+    std.crypto.ct_eq(std.bytes.of_str(expected).view_of(), std.bytes.of_str(provided).view_of())
+}
+
+/// Returns true if the host address is loopback-only.
+pub fn is_loopback_host(host: str) -> bool {
+    let h = host.trim().lower()
+    h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
+}
+
+/// Validate admin bind policy. The server refuses to start without BLOODGAUGE_ADMIN_TOKEN on every
+/// address, because a loopback bind behind a reverse proxy is still reachable from the internet.
+/// `no_auth` (`--no-auth`) turns the check off for local tests, and only for a loopback bind.
+pub fn validate_bind_auth(host: str, admin_token: str, no_auth: bool) -> () fails { GaugeError } {
+    if !admin_token.trim().is_empty() {
+        return ()
+    }
+    if !is_loopback_host(host) {
+        fail GaugeError.BadInput { msg: "refusing non-loopback bind without BLOODGAUGE_ADMIN_TOKEN set" }
+    }
+    if !no_auth {
+        fail GaugeError.BadInput { msg: "BLOODGAUGE_ADMIN_TOKEN is not set. Set it, or pass --no-auth for tests on this computer only" }
+    }
+}
+
+/// Check if an incoming payload body exceeds the configured maximum size.
+pub fn check_payload_size(len: u64, max_bytes: u64) -> () fails { GaugeError } {
+    if len > max_bytes {
+        fail GaugeError.PayloadTooLarge { len: len, max: max_bytes }
+    }
+}
+
+/// Deterministic feature-flag bucket in [0, 99] for (flag_key, distinct_id) using Xxh64.
+pub fn flag_bucket(flag_key: str, distinct_id: str) -> u64 {
+    let h = std.hash.Xxh64.new(0xB100D6A06E000001u64)
+    h.update(std.bytes.of_str(flag_key).view_of())
+    h.update([0u8])
+    h.update(std.bytes.of_str(distinct_id).view_of())
+    h.finish() % 100u64
+}
+
+/// Extract a Bearer token from an Authorization header value.
+pub fn extract_bearer_token(header_val: str) -> Option<str> {
+    let trimmed = header_val.trim()
+    if trimmed.len() <= 7u64 {
+        return .None
+    }
+    // Compare bytes, not text: slicing a str inside a multi-byte character stops the program.
+    let raw = std.bytes.of_str(trimmed)
+    let bytes = raw.view_of()
+    if std.bytes.eq_ignore_ascii_case(bytes, 0u64, 6u64, "bearer") && bytes[6] == 32u8 {
+        // Byte 6 is an ASCII space, so offset 7 is always a character boundary.
+        let tok = trimmed[7..trimmed.len()].trim()
+        if !tok.is_empty() {
+            return .Some(tok.clone())
+        }
+    }
+    .None
+}
+
+/// Extract a named cookie value from a Cookie header.
+pub fn extract_cookie(cookie_header: str, name: str) -> Option<str> {
+    let parts = cookie_header.split(";")
+    for part in parts {
+        let kv = part.trim()
+        let eq = kv.find("=") catch { std.NotFound { .. } => continue }
+        let k = kv[0..eq].trim()
+        if k == name {
+            return .Some(kv[(eq + 1u64)..kv.len()].trim().clone())
+        }
+    }
+    .None
+}
+
+/// Sanitize a string for safe display in JSON/HTML contexts by stripping ASCII control characters.
+pub fn strip_control_chars(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let raw = std.bytes.of_str(s)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b >= 0x20u8 || b == 0x09u8 || b == 0x0au8 || b == 0x0du8 {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Generate a pseudo-random hex event UUID when a client omits `uuid`.
+pub fn generate_event_uuid(seed_counter: u64, now_ms: i64, distinct_id: str, event_name: str) -> str {
+    let h = std.hash.Blake3.new()
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(seed_counter)
+    b.push_u64_le(now_ms.to_u64())
+    h.update(b.view_of())
+    h.update(std.bytes.of_str(distinct_id).view_of())
+    h.update([0u8])
+    h.update(std.bytes.of_str(event_name).view_of())
+    let digest = h.finish()
+    let hex_chars = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0..16 {
+        let byte = digest[i]
+        out.push_byte(hex_chars.byte((byte >> 4u8).to_u64()))
+        out.push_byte(hex_chars.byte((byte & 0x0fu8).to_u64()))
+    }
+    out.to_str() catch { std.Malformed { .. } => "00000000000000000000000000000000" }
+}
+
+/// Convert a Unix timestamp in milliseconds to UTC YYYYMMDD integer bucket.
+pub fn ymd_from_ms(ts_ms: i64) -> i64 {
+    let secs = if ts_ms < 0 { 0i64 } else { ts_ms / 1000i64 }
+    let z = secs / 86400i64 + 719468i64
+    let era = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    let year = y + (if m <= 2i64 { 1i64 } else { 0i64 })
+    year * 10000i64 + m * 100i64 + d
+}
+
+/// Convert a UTC YYYYMMDD integer to Unix days since 1970-01-01.
+pub fn days_from_ymd(ymd: i64) -> i64 {
+    let y0 = ymd / 10000i64
+    let m = (ymd / 100i64) % 100i64
+    let d = ymd % 100i64
+    let y = if m <= 2i64 { y0 - 1i64 } else { y0 }
+    let era = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe = y - era * 400i64
+    let mp = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+/// Shift a YYYYMMDD bucket by delta days.
+pub fn add_days_ymd(ymd: i64, delta_days: i64) -> i64 {
+    let days = days_from_ymd(ymd) + delta_days
+    ymd_from_ms(days * 86400i64 * 1000i64)
+}
+
+/// Escape a string as a JSON string literal (with surrounding quotes).
+pub fn json_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+    out.to_str() catch { std.Malformed { .. } => "\"\"" }
+}

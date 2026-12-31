@@ -1,0 +1,40 @@
+{
+  "$schema": "https://raw.githubusercontent.com/hashgraph-online/awesome-blood/main/schema/blood-resource-v1.1.0.schema.json",
+  "specVersion": "1.1.0",
+  "name": "Bloodgauge",
+  "version": "0.1.0",
+  "kind": "server",
+  "summary": "Single-binary, PostHog-compatible product analytics, funnels, retention, feature flags, and MCP server written in Blood.",
+  "url": "https://github.com/sohaibt/bloodgauge",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sohaibt/bloodgauge"
+  },
+  "license": "MIT",
+  "blood": {
+    "minVersion": "0.0.25",
+    "testedVersions": ["0.0.25"],
+    "notes": "Built and tested against Blood 0.0.25. Blood is pre-alpha."
+  },
+  "platforms": ["macos", "linux"],
+  "maturity": "experimental",
+  "topics": ["analytics", "posthog", "feature-flags", "sqlite", "mcp", "roaring-bitmap", "hyperloglog"],
+  "maintainers": [{ "github": "sohaibt" }],
+  "usage": {
+    "summary": "Build the bloodgauge binary, start the server on loopback behind a TLS proxy, or run the built-in MCP server.",
+    "commands": [
+      { "label": "Get packages", "command": "blood pkg fetch" },
+      { "label": "Build", "command": "blood build bloodgauge.main --release -o build/bloodgauge" },
+      { "label": "Serve", "command": "BLOODGAUGE_ADMIN_TOKEN=choose-a-long-password ./build/bloodgauge serve --host 127.0.0.1 --port 8080 --db bloodgauge.db" },
+      { "label": "MCP server", "command": "./build/bloodgauge mcp --db bloodgauge.db" },
+      { "label": "Benchmark", "command": "./bench --events 1000000 --users 50000" }
+    ]
+  },
+  "safety": {
+    "notes": [
+      "Blood 0.0.25 is pre-alpha. Use Bloodgauge behind a TLS reverse proxy (Caddy/Nginx/Cloudflare) and keep backups of your SQLite file.",
+      "The server refuses to start unless BLOODGAUGE_ADMIN_TOKEN is set. --no-auth turns this off for tests on 127.0.0.1.",
+      "MCP set_flag is disabled unless --allow-write is explicitly passed."
+    ]
+  }
+}

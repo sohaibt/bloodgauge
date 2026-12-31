@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+export PATH="${HOME}/.blood/bin:${PATH}"
+cd "$ROOT"
+
+EVENTS=1000000
+USERS=50000
+SEED=1
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --events)
+      EVENTS="$2"
+      shift 2
+      ;;
+    --users)
+      USERS="$2"
+      shift 2
+      ;;
+    --seed)
+      SEED="$2"
+      shift 2
+      ;;
+    *)
+      echo "unknown argument: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+mkdir -p "$ROOT/build"
+blood build bloodgauge.main --release -o "$ROOT/build/bloodgauge"
+BIN="$ROOT/build/bloodgauge"
+SIZE="$(wc -c < "$BIN" | tr -d ' ')"
+rm -f "$ROOT/build/bench.db" "$ROOT/build/bench.db-wal" "$ROOT/build/bench.db-shm"
+echo "release binary: $BIN ($SIZE bytes)"
+"$BIN" bench --events "$EVENTS" --users "$USERS" --seed "$SEED" --db "$ROOT/build/bench.db" --markdown --json-out "$ROOT/build/bench.json"
+echo
+echo "JSON written to $ROOT/build/bench.json"
+cat "$ROOT/build/bench.json"
+echo

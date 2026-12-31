@@ -1,0 +1,138 @@
+namespace bloodgauge
+
+pub const VERSION: str = "0.1.0"
+
+priv fn print_help() needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("bloodgauge ${VERSION} - Single-binary PostHog-compatible analytics in Blood\n\nUsage:\n  bloodgauge serve [--host 127.0.0.1] [--port 8080] [--db bloodgauge.db] [--no-auth]\n  bloodgauge mcp [--db bloodgauge.db] [--allow-write]\n  bloodgauge bench [--events 1000000] [--users 50000] [--seed 1] [--db bench.db] [--markdown] [--json-out path]\n  bloodgauge --version\n  bloodgauge --help\n\nEnvironment variables:\n  BLOODGAUGE_HOST           Bind address (default 127.0.0.1)\n  BLOODGAUGE_PORT           Bind port (default 8080)\n  BLOODGAUGE_DB             SQLite path (default bloodgauge.db)\n  BLOODGAUGE_ADMIN_TOKEN    Admin password. Required, unless --no-auth is used on 127.0.0.1\n  BLOODGAUGE_MAX_BODY_BYTES Max request payload size (default 2097152)\n  BLOODGAUGE_RATE_LIMIT_RPS Requests/sec GCRA limit (default 500)\n  BLOODGAUGE_RETENTION_DAYS Auto-prune events older than N days (default 90)\n").view_of())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0u64 {
+            print_help()
+            return 0u8
+        }
+        let cmd = args[0]
+        if cmd == "--version" || cmd == "-V" || cmd == "version" {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("bloodgauge ${VERSION}\n").view_of())
+            return 0u8
+        }
+        if cmd == "--help" || cmd == "-h" || cmd == "help" {
+            print_help()
+            return 0u8
+        }
+        if cmd == "serve" {
+            let host = std.sys.Env.var("BLOODGAUGE_HOST") ?? "127.0.0.1"
+            let port_s = std.sys.Env.var("BLOODGAUGE_PORT") ?? "8080"
+            let port = (std.num.parse_u64(port_s) catch { _ => 8080u64 }).to_u16()
+            let db_path = std.sys.Env.var("BLOODGAUGE_DB") ?? "bloodgauge.db"
+            let admin_token = std.sys.Env.var("BLOODGAUGE_ADMIN_TOKEN") ?? ""
+            let max_body = std.num.parse_u64(std.sys.Env.var("BLOODGAUGE_MAX_BODY_BYTES") ?? "2097152") catch { _ => 2097152u64 }
+            let rps = std.num.parse_u64(std.sys.Env.var("BLOODGAUGE_RATE_LIMIT_RPS") ?? "500") catch { _ => 500u64 }
+            let ret_days = std.num.parse_u64(std.sys.Env.var("BLOODGAUGE_RETENTION_DAYS") ?? "90") catch { _ => 90u64 }
+            let no_auth = false
+            let i = 1u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--host" && i + 1u64 < args.len() {
+                    host = args[i + 1u64].clone()
+                    i += 2u64
+                } else if a == "--port" && i + 1u64 < args.len() {
+                    port = (std.num.parse_u64(args[i + 1u64]) catch { _ => 8080u64 }).to_u16()
+                    i += 2u64
+                } else if a == "--no-auth" {
+                    no_auth = true
+                    i += 1u64
+                } else if a == "--db" && i + 1u64 < args.len() {
+                    db_path = args[i + 1u64].clone()
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            }
+            let cfg = ServerConfig {
+                host: host,
+                port: port,
+                db_path: db_path,
+                admin_token: admin_token,
+                max_body_bytes: max_body,
+                rate_limit_rps: rps,
+                retention_days: ret_days,
+                cookieless: true,
+                no_auth: no_auth,
+            }
+            return run_server(cfg)
+        }
+        if cmd == "mcp" {
+            let db_path = std.sys.Env.var("BLOODGAUGE_DB") ?? "bloodgauge.db"
+            let allow_write = false
+            let i = 1u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--db" && i + 1u64 < args.len() {
+                    db_path = args[i + 1u64].clone()
+                    i += 2u64
+                } else if a == "--allow-write" {
+                    allow_write = true
+                    i += 1u64
+                } else {
+                    i += 1u64
+                }
+            }
+            return bloodgauge.mcp.serve_db(db_path, allow_write)
+        }
+        if cmd == "bench" {
+            let db_path = "/tmp/bloodgauge_bench.db"
+            let events = 1_000_000u64
+            let users = 50_000u64
+            let seed = 1u64
+            let markdown = false
+            let json_out = ""
+            let i = 1u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--db" && i + 1u64 < args.len() {
+                    db_path = args[i + 1u64].clone()
+                    i += 2u64
+                } else if a == "--events" && i + 1u64 < args.len() {
+                    events = std.num.parse_u64(args[i + 1u64]) catch { _ => 1_000_000u64 }
+                    i += 2u64
+                } else if a == "--users" && i + 1u64 < args.len() {
+                    users = std.num.parse_u64(args[i + 1u64]) catch { _ => 50_000u64 }
+                    i += 2u64
+                } else if a == "--seed" && i + 1u64 < args.len() {
+                    seed = std.num.parse_u64(args[i + 1u64]) catch { _ => 1u64 }
+                    i += 2u64
+                } else if a == "--markdown" {
+                    markdown = true
+                    i += 1u64
+                } else if a == "--json-out" && i + 1u64 < args.len() {
+                    json_out = args[i + 1u64].clone()
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            }
+            let report = bloodgauge.bench.run_benchmark(db_path, events, users, seed) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("bloodgauge bench failed")
+                    return 1u8
+                },
+            }
+            let j = std.json.encode(report)
+            if !json_out.is_empty() {
+                let _ = try std.sys.write_text(json_out, j)
+            }
+            if markdown {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str(bloodgauge.bench.format_markdown(report)).view_of())
+            } else {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${j}\n").view_of())
+            }
+            return 0u8
+        }
+        std.sys.Stdio.eprintln("unknown command: $cmd")
+        print_help()
+        1u8
+    }
+}

@@ -1,0 +1,5 @@
+# Terminate HTTPS with Caddy in front of Bloodgauge (which listens on plain HTTP loopback).
+# Set BLOODGAUGE_ADMIN_TOKEN, and never start Bloodgauge with --no-auth behind this proxy.
+analytics.example.com {
+    reverse_proxy 127.0.0.1:8080
+}

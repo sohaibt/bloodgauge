@@ -1,0 +1,9 @@
+/build
+/target
+*.db
+*.db-wal
+*.db-shm
+/bench_out
+.DS_Store
+__pycache__/
+node_modules/

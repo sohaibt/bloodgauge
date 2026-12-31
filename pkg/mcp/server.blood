@@ -1,0 +1,220 @@
+namespace bloodgauge.mcp
+
+/// Bloodgauge MCP stdio server state.
+pub struct GaugeMcp {
+    pub allow_write: bool
+    pub sip_key: std.crypto.SipKey
+    pub flags: bloodgauge.core.FlagEngine
+}
+
+@derive(std.Json)
+pub struct OverviewArgs {
+    pub days: Option<u64> = .None
+}
+
+@derive(std.Json)
+pub struct FunnelArgs {
+    pub steps: Vec<str>
+    pub days: Option<u64> = .None
+    pub window_hours: Option<u64> = .None
+}
+
+@derive(std.Json)
+pub struct RetentionArgs {
+    pub start_event: str
+    pub return_event: str
+    pub weeks: Option<u64> = .None
+}
+
+@derive(std.Json)
+pub struct QueryEventsArgs {
+    pub event_name: Option<str> = .None
+    pub person_id: Option<i64> = .None
+    pub property_filter: Option<str> = .None
+    pub limit: Option<u64> = .None
+}
+
+@derive(std.Json)
+pub struct SetFlagArgs {
+    pub key: str
+    pub enabled: bool
+    pub rollout_pct: Option<u64> = .None
+    pub filters_json: Option<str> = .None
+    pub payload_json: Option<str> = .None
+}
+
+priv fn schema(raw: str) -> mcp.Schema fails { mcp.Error } {
+    mcp.Schema.parse(raw)?
+}
+
+/// Catalog of the six Bloodgauge MCP tools.
+pub fn catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = [
+        mcp.Tool.new(
+            "get_overview",
+            "Return DAU, WAU, MAU, total events, previous period comparison, and top events.",
+            schema(r#"{"type":"object","properties":{"days":{"type":"integer"}}}"#)?,
+        ),
+        mcp.Tool.new(
+            "run_funnel",
+            "Run an ordered multi-step funnel across 2 or more events and return step counts and conversion rates.",
+            schema(r#"{"type":"object","properties":{"steps":{"type":"array","items":{"type":"string"}},"days":{"type":"integer"},"window_hours":{"type":"integer"}},"required":["steps"]}"#)?,
+        ),
+        mcp.Tool.new(
+            "get_retention",
+            "Compute a weekly cohort retention grid from start_event to return_event.",
+            schema(r#"{"type":"object","properties":{"start_event":{"type":"string"},"return_event":{"type":"string"},"weeks":{"type":"integer"}},"required":["start_event","return_event"]}"#)?,
+        ),
+        mcp.Tool.new(
+            "query_events",
+            "Query recent stored events filtered by optional event_name, person_id, or property substring.",
+            schema(r#"{"type":"object","properties":{"event_name":{"type":"string"},"person_id":{"type":"integer"},"property_filter":{"type":"string"},"limit":{"type":"integer"}}}"#)?,
+        ),
+        mcp.Tool.new(
+            "list_flags",
+            "List active feature flags and their rollout percentages.",
+            schema(r#"{"type":"object","properties":{}}"#)?,
+        ),
+        mcp.Tool.new(
+            "set_flag",
+            "Create or update a feature flag (requires --allow-write when launching bloodgauge mcp). Fields you leave out keep their current value. A new flag starts at 100% rollout with no filters.",
+            schema(r#"{"type":"object","properties":{"key":{"type":"string"},"enabled":{"type":"boolean"},"rollout_pct":{"type":"integer"},"filters_json":{"type":"string"},"payload_json":{"type":"string"}},"required":["key","enabled"]}"#)?,
+        ),
+    ]
+    mcp.Catalog.new(tools: tools)?
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000i64)
+}
+
+priv fn handle_call(mut srv: GaugeMcp, call: mcp.Tool.Call) -> mcp.Tool.Result needs { sql.Db, std.sys.Clock } {
+    let tnow = now_ms()
+    match call.name {
+        "get_overview" => {
+            let args = call.decode<OverviewArgs>() catch { std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for get_overview")
+            }
+            let days = args.days ?? 7u64
+            let ov = bloodgauge.core.get_overview(days, tnow, srv.sip_key) catch {
+                _ => return mcp.Tool.Result.error("database error computing overview")
+            }
+            mcp.Tool.Result.text(std.json.encode(ov))
+        },
+        "run_funnel" => {
+            let args = call.decode<FunnelArgs>() catch { std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for run_funnel")
+            }
+            let res = bloodgauge.core.run_funnel(args.steps.view_of(), args.days ?? 14u64, args.window_hours ?? 24u64, tnow, srv.sip_key) catch {
+                bloodgauge.core.GaugeError.BadInput { msg } => return mcp.Tool.Result.error(msg),
+                _ => return mcp.Tool.Result.error("database error running funnel"),
+            }
+            mcp.Tool.Result.text(std.json.encode(res))
+        },
+        "get_retention" => {
+            let args = call.decode<RetentionArgs>() catch { std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for get_retention")
+            }
+            let res = bloodgauge.core.get_retention(args.start_event, args.return_event, args.weeks ?? 6u64, "week", tnow, srv.sip_key) catch {
+                _ => return mcp.Tool.Result.error("database error computing retention")
+            }
+            mcp.Tool.Result.text(std.json.encode(res))
+        },
+        "query_events" => {
+            let args = call.decode<QueryEventsArgs>() catch { std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for query_events")
+            }
+            let req_limit = args.limit ?? 50u64
+            let pf = (args.property_filter ?? "").trim().lower()
+            let fetch_limit = if pf.is_empty() { req_limit } else { 500u64 }
+            let rows = bloodgauge.core.query_recent_events(args.event_name ?? "", args.person_id ?? 0i64, fetch_limit) catch {
+                _ => return mcp.Tool.Result.error("database error querying events")
+            }
+            let filtered = if pf.is_empty() {
+                rows
+            } else {
+                let out = Vec.new<bloodgauge.core.EventRecord>()
+                for r in rows {
+                    if r.props_json.lower().contains(pf) {
+                        out.push(r.clone())
+                        if out.len() >= req_limit { break }
+                    }
+                }
+                out
+            }
+            mcp.Tool.Result.text(std.json.encode(filtered))
+        },
+        "list_flags" => {
+            let flags = bloodgauge.core.list_flags_db() catch {
+                _ => return mcp.Tool.Result.error("database error listing flags")
+            }
+            mcp.Tool.Result.text(std.json.encode(flags))
+        },
+        "set_flag" => {
+            if !srv.allow_write {
+                return mcp.Tool.Result.error("set_flag refused: start bloodgauge mcp with --allow-write to modify flags")
+            }
+            let args = call.decode<SetFlagArgs>() catch { std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for set_flag")
+            }
+            let proj = bloodgauge.core.get_default_project() catch {
+                _ => return mcp.Tool.Result.error("no project configured in database")
+            }
+            let flag = bloodgauge.core.upsert_flag_db(
+                proj.id,
+                args.key,
+                args.enabled,
+                args.rollout_pct,
+                args.filters_json,
+                args.payload_json,
+                tnow,
+            ) catch {
+                bloodgauge.core.GaugeError.BadInput { msg } => return mcp.Tool.Result.error(msg),
+                _ => return mcp.Tool.Result.error("database error updating flag"),
+            }
+            srv.flags.put_cached(flag.clone())
+            mcp.Tool.Result.text(std.json.encode(flag))
+        },
+        _ => mcp.Tool.Result.error("unknown tool: ${call.name}"),
+    }
+}
+
+priv fn handle_event(mut srv: GaugeMcp, mut session: mcp.Session, move ev: mcp.Event) needs { sql.Db, std.sys.Clock } {
+    match move ev {
+        mcp.Event.CallTool(call) => {
+            let cid = call.id
+            let res = handle_call(mut srv, call)
+            let _ = session.reply_tool(cid, move res)
+        },
+        _ => (),
+    }
+}
+
+/// Run the Bloodgauge MCP server over stdio against the given SQLite DB path.
+pub fn serve_db(db_path: str, allow_write: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        let sip_key = std.crypto.SipKey.random() catch { _ => std.crypto.SipKey.from_bytes([1u8; 16]) }
+        provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions {}) } {
+            bloodgauge.core.ensure_schema(now_ms(), bloodgauge.core.new_project_key()?)?
+            let flags = bloodgauge.core.FlagEngine.new(sip_key)?
+            flags.reload()?
+            let cat = catalog()?
+            let session = mcp.Session.new(mcp.Session.Config.new("bloodgauge", "0.1.0"), move cat)?
+            let runner = mcp.stdio.Runner.new()
+            let srv = GaugeMcp { allow_write: allow_write, sip_key: sip_key, flags: move flags }
+            while runner.next(mut session)? is .Some(event) {
+                handle_event(mut srv, mut session, move event)
+                let _ = runner.flush(mut session)?
+            }
+            0u8
+        }
+    } catch {
+        mcp.Error { message, .. } => {
+            std.sys.Stdio.eprintln("bloodgauge mcp: $message")
+            1u8
+        },
+        mcp.stdio.Error { message, .. } => {
+            std.sys.Stdio.eprintln("bloodgauge mcp: $message")
+            1u8
+        },
+        _ => {
+            std.sys.Stdio.eprintln("bloodgauge mcp: database or io error")
+            1u8
+        },
+    }
+}

@@ -1,0 +1,18 @@
+Package {
+    name: "bloodgauge.mcp"
+    version: "0.1.0"
+    caps: [.Fs, .Clock, .Random, .Env, .Stdio]
+    test_caps: [.Fs, .Clock, .Random, .Env, .Stdio]
+    deps: [
+        Dep { name: "bloodgauge.core", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sketch", source: .Blood }
+        Dep { name: "bitmap", source: .Blood }
+        Dep { name: "cache", source: .Blood, caps: [.Clock] }
+    ]
+}

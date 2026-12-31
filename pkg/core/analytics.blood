@@ -1,0 +1,495 @@
+namespace bloodgauge.core
+
+/// Build Overview metrics (DAU/WAU/MAU from HyperLogLog sketches, exact DAU check, top events).
+/// Queries MIN(start_ymd, mau_start_ymd) so windows > 30 days are never truncated.
+pub fn get_overview(days: u64, now_ms: i64, sip_key: std.crypto.SipKey) -> Overview needs { sql.Db } fails { sql.Error } {
+    let d = if days == 0u64 { 7u64 } else if days > 365u64 { 365u64 } else { days }
+    let today_ymd = ymd_from_ms(now_ms)
+    let start_ymd = add_days_ymd(today_ymd, -(d.to_i64() - 1i64))
+    let prev_start_ymd = add_days_ymd(start_ymd, -(d.to_i64()))
+    let wau_start_ymd = add_days_ymd(today_ymd, -6i64)
+    let mau_start_ymd = add_days_ymd(today_ymd, -29i64)
+    let query_start_ymd = if start_ymd < mau_start_ymd { start_ymd } else { mau_start_ymd }
+
+    let sk_rows = sql.query_as<SketchDbRow>(
+        "SELECT day_ymd, event_name, sketch_blob, bitmap_blob, event_count FROM daily_sketches WHERE day_ymd >= ? AND day_ymd <= ? ORDER BY day_ymd",
+        [sql.int(query_start_ymd), sql.int(today_ymd)],
+    )?
+
+    let dau_hll = sketch.HyperLogLog.new(12u8, 0xB100D6A06Eu64) catch { _ => fail sql.Error.Internal }
+    let wau_hll = sketch.HyperLogLog.new(12u8, 0xB100D6A06Eu64) catch { _ => fail sql.Error.Internal }
+    let mau_hll = sketch.HyperLogLog.new(12u8, 0xB100D6A06Eu64) catch { _ => fail sql.Error.Internal }
+    let day_hlls = std.SecureMap.with_key<str, sketch.HyperLogLog>(sip_key)
+    let day_bmps = std.SecureMap.with_key<str, bitmap.Roaring>(sip_key)
+    let day_cnts = std.SecureMap.with_key<i64, u64>(sip_key)
+    let ev_cnts = std.SecureMap.with_key<str, u64>(sip_key)
+    let ev_bmps = std.SecureMap.with_key<str, bitmap.Roaring>(sip_key)
+    let total_events = 0u64
+
+    for r in sk_rows {
+        let parsed_hll = if r.sketch_blob.len() > 0u64 {
+            sketch.HyperLogLog.from_bytes(r.sketch_blob.view_of()) catch {
+                _ => sketch.HyperLogLog.new(12u8, 0xB100D6A06Eu64) catch { _ => fail sql.Error.Internal }
+            }
+        } else {
+            sketch.HyperLogLog.new(12u8, 0xB100D6A06Eu64) catch { _ => fail sql.Error.Internal }
+        }
+        let parsed_bmp = if r.bitmap_blob.len() > 0u64 {
+            bitmap.Roaring.decode_portable(r.bitmap_blob.view_of()) catch { _ => bitmap.Roaring.new() }
+        } else {
+            bitmap.Roaring.new()
+        }
+        if r.day_ymd >= mau_start_ymd {
+            let _ = try mau_hll.merge(parsed_hll)
+        }
+        if r.day_ymd >= wau_start_ymd {
+            let _ = try wau_hll.merge(parsed_hll)
+        }
+        if r.day_ymd == today_ymd {
+            let _ = try dau_hll.merge(parsed_hll)
+        }
+        if r.day_ymd >= start_ymd {
+            total_events += r.event_count.to_u64()
+            let prev_c = day_cnts.get_cloned(r.day_ymd) ?? 0u64
+            day_cnts.insert(r.day_ymd, prev_c + r.event_count.to_u64())
+            if !day_hlls.contains("${r.day_ymd}") {
+                let fresh_h = sketch.HyperLogLog.new(12u8, 0xB100D6A06Eu64) catch { _ => fail sql.Error.Internal }
+                day_hlls.insert("${r.day_ymd}", move fresh_h)
+            }
+            if day_hlls.index_of_str_opt("${r.day_ymd}") is .Some(idx) {
+                day_hlls.with_value_mut(idx) { h => let _ = try h.merge(parsed_hll) }
+            }
+            if !day_bmps.contains("${r.day_ymd}") {
+                day_bmps.insert("${r.day_ymd}", bitmap.Roaring.new())
+            }
+            if day_bmps.index_of_str_opt("${r.day_ymd}") is .Some(idx) {
+                day_bmps.with_value_mut(idx) { b => b.union_with(parsed_bmp) }
+            }
+            let prev_ec = ev_cnts.get_cloned(r.event_name) ?? 0u64
+            ev_cnts.insert(r.event_name.clone(), prev_ec + r.event_count.to_u64())
+            if !ev_bmps.contains(r.event_name) {
+                ev_bmps.insert(r.event_name.clone(), bitmap.Roaring.new())
+            }
+            if ev_bmps.index_of_str_opt(r.event_name) is .Some(idx) {
+                ev_bmps.with_value_mut(idx) { b => b.union_with(parsed_bmp) }
+            }
+        }
+    }
+
+    let prev_rows = sql.query_as<CountRow>(
+        "SELECT COALESCE(SUM(event_count), 0) AS cnt FROM daily_sketches WHERE day_ymd >= ? AND day_ymd < ?",
+        [sql.int(prev_start_ymd), sql.int(start_ymd)],
+    )?
+    let prev_total = if prev_rows.len() > 0u64 { prev_rows[0].cnt.to_u64() } else { 0u64 }
+
+    let daily = Vec.with_capacity<DailyPoint>(d)
+    for offset in 0..d {
+        let day = add_days_ymd(start_ymd, offset.to_i64())
+        let evs = day_cnts.get_cloned(day) ?? 0u64
+        let approx = match day_hlls.get_cloned("${day}") {
+            .Some(h) => h.estimate().round().to_u64(),
+            .None => 0u64,
+        }
+        let exact = match day_bmps.get_cloned("${day}") {
+            .Some(b) => b.len(),
+            .None => 0u64,
+        }
+        daily.push(DailyPoint {
+            day_ymd: day,
+            events: evs,
+            dau_approx: approx,
+            dau_exact: exact,
+        })
+    }
+
+    let top_events = Vec.new<EventCount>()
+    ev_cnts.for_each { k, v =>
+        let uniq = match ev_bmps.get_cloned(k) {
+            .Some(b) => b.len(),
+            .None => 0u64,
+        }
+        top_events.push(EventCount { event_name: k.clone(), count: v, unique_users: uniq })
+    }
+    top_events.sort_by { a, b =>
+        if b.count > a.count { Ordering.Greater } else if b.count < a.count { Ordering.Less } else { Ordering.Equal }
+    }
+    let dau_exact = match day_bmps.get_cloned("${today_ymd}") {
+        .Some(b) => b.len(),
+        .None => 0u64,
+    }
+    Overview {
+        days: d,
+        total_events: total_events,
+        prev_total_events: prev_total,
+        dau_approx: dau_hll.estimate().round().to_u64(),
+        wau_approx: wau_hll.estimate().round().to_u64(),
+        mau_approx: mau_hll.estimate().round().to_u64(),
+        dau_exact: dau_exact,
+        top_events: top_events,
+        daily: daily,
+    }
+}
+
+/// Helper: union all Roaring bitmaps for a given event name and project across [start_ymd, end_ymd].
+priv fn load_event_bitmap(project_id: i64, event_name: str, start_ymd: i64, end_ymd: i64) -> bitmap.Roaring needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<SketchDbRow>(
+        "SELECT day_ymd, event_name, sketch_blob, bitmap_blob, event_count FROM daily_sketches WHERE project_id = ? AND event_name = ? AND day_ymd >= ? AND day_ymd <= ?",
+        [sql.int(project_id), sql.text(event_name), sql.int(start_ymd), sql.int(end_ymd)],
+    )?
+    let out = bitmap.Roaring.new()
+    for r in rows {
+        if r.bitmap_blob.len() > 0u64 {
+            let b = bitmap.Roaring.decode_portable(r.bitmap_blob.view_of()) catch { _ => continue }
+            out.union_with(b)
+        }
+    }
+    out
+}
+
+/// Ordered sliding-window check: returns true if a sorted timestamp list `step0`..`stepK`
+/// admits a strictly non-decreasing chain `t0 <= t1 <= ... <= tk` with `tk - t0 <= win_ms`.
+priv fn matches_ordered_window(chain_starts: [i64], next_ts: [i64], win_ms: i64, mut out_t0: Vec<i64>) -> bool {
+    out_t0.clear()
+    let j = 0u64
+    for i in 0..chain_starts.len {
+        let t0 = chain_starts[i]
+        while j < next_ts.len && next_ts[j] < t0 {
+            j += 1u64
+        }
+        if j < next_ts.len && (next_ts[j] - t0) <= win_ms {
+            out_t0.push(t0)
+        }
+    }
+    !out_t0.is_empty()
+}
+
+/// Run an ordered multi-step funnel scoped to project_id and [start_ms, now_ms].
+/// Handles repeat step-0 events accurately (tries every step-0 occurrence in sorted order).
+pub fn run_funnel_for_project(project_id: i64, steps: [str], days: u64, window_hours: u64, now_ms: i64) -> FunnelResult needs { sql.Db, std.sys.Clock } fails { sql.Error, GaugeError } {
+    if steps.len < 2u64 {
+        fail GaugeError.BadInput { msg: "funnel requires at least 2 steps" }
+    }
+    let t0_clock = std.sys.Clock.now()
+    let d = if days == 0u64 { 14u64 } else { days }
+    let wh = if window_hours == 0u64 { 24u64 } else { window_hours }
+    let win_ms = wh.to_i64() * 3600i64 * 1000i64
+    let today_ymd = ymd_from_ms(now_ms)
+    let start_ymd = add_days_ymd(today_ymd, -(d.to_i64() - 1i64))
+    let start_ms = days_from_ymd(start_ymd) * 86400i64 * 1000i64
+    let end_ms = now_ms
+
+    // Step 0: load exact candidate bitmap scoped to project_id and date range.
+    let step_bitmaps = Vec.with_capacity<bitmap.Roaring>(steps.len)
+    for s_idx in 0..steps.len {
+        step_bitmaps.push(load_event_bitmap(project_id, steps[s_idx], start_ymd, today_ymd)?)
+    }
+    let first_count = step_bitmaps[0].len()
+    let step_results = Vec.with_capacity<FunnelStepResult>(steps.len)
+    step_results.push(FunnelStepResult {
+        step: 1u64,
+        event_name: steps[0].clone(),
+        count: first_count,
+        conversion_from_prev: if first_count > 0u64 { 100.0 } else { 0.0 },
+        conversion_from_first: if first_count > 0u64 { 100.0 } else { 0.0 },
+    })
+    if first_count == 0u64 {
+        for s_idx in 1..steps.len {
+            step_results.push(FunnelStepResult {
+                step: s_idx + 1u64,
+                event_name: steps[s_idx].clone(),
+                count: 0u64,
+                conversion_from_prev: 0.0,
+                conversion_from_first: 0.0,
+            })
+        }
+        let elapsed_ms = (std.sys.Clock.now() - t0_clock).to_f64() / 1_000_000.0
+        return FunnelResult { days: d, window_hours: wh, query_ms: elapsed_ms, steps: step_results }
+    }
+
+    // Track cumulative bitmap intersection so we skip any person missing a step.
+    let candidates = step_bitmaps[0].clone()
+    let max_pid = candidates.max() ?? 0u32
+    let dense_cap = max_pid.to_u64() + 1u64
+
+    // Per-person active (t0, last_ts) candidate chains stored in dense parallel vectors for speed.
+    // To handle repeat step-0 events accurately, step 0 collects ALL timestamps per person.
+    let step0_rows = sql.query_as<EventTsRow>(
+        "SELECT person_id, ts_ms FROM events WHERE project_id = ? AND event_name = ? AND ts_ms >= ? AND ts_ms <= ? ORDER BY person_id, ts_ms",
+        [sql.int(project_id), sql.text(steps[0]), sql.int(start_ms), sql.int(end_ms)],
+    )?
+    // Group step-0 timestamps per person_id (already sorted by SQL ORDER BY).
+    let p_ids = Vec.new<u32>()
+    let p_offsets = Vec.new<u64>()
+    let p_lens = Vec.new<u64>()
+    let all_t0 = Vec.with_capacity<i64>(step0_rows.len())
+    let p_slot = Vec.filled<i64>(dense_cap, -1i64)
+
+    let cur_pid = -1i64
+    for r in step0_rows {
+        let upid = r.person_id.to_u64()
+        if upid >= dense_cap { continue }
+        if r.person_id != cur_pid {
+            cur_pid = r.person_id
+            let slot = p_ids.len().to_i64()
+            p_slot[upid] = slot
+            p_ids.push(r.person_id.to_u32())
+            p_offsets.push(all_t0.len())
+            p_lens.push(0u64)
+        }
+        all_t0.push(r.ts_ms)
+        let last_i = p_lens.len() - 1u64
+        p_lens[last_i] += 1u64
+    }
+
+    // Active state per slot: store current best chain start (t0) and last matched ts per step-0 occurrence.
+    // Because we walk strictly forward in sorted order, each occurrence tracks its earliest valid last_ts.
+    let active_t0 = all_t0.clone()
+    let active_last = all_t0.clone()
+    let active_alive = Vec.filled<bool>(all_t0.len(), true)
+    let prev_count = p_ids.len()
+    step_results[0].count = prev_count
+    step_results[0].conversion_from_prev = if prev_count > 0u64 { 100.0 } else { 0.0 }
+    step_results[0].conversion_from_first = if prev_count > 0u64 { 100.0 } else { 0.0 }
+
+    let first_actual = prev_count
+    for s_idx in 1..steps.len {
+        candidates.intersection_with(step_bitmaps[s_idx])
+        if candidates.is_empty() {
+            step_results.push(FunnelStepResult {
+                step: s_idx + 1u64,
+                event_name: steps[s_idx].clone(),
+                count: 0u64,
+                conversion_from_prev: 0.0,
+                conversion_from_first: 0.0,
+            })
+            prev_count = 0u64
+            continue
+        }
+        let rows = sql.query_as<EventTsRow>(
+            "SELECT person_id, ts_ms FROM events WHERE project_id = ? AND event_name = ? AND ts_ms >= ? AND ts_ms <= ? ORDER BY person_id, ts_ms",
+            [sql.int(project_id), sql.text(steps[s_idx]), sql.int(start_ms), sql.int(end_ms)],
+        )?
+        let matched_persons = 0u64
+        let ri = 0u64
+        let rlen = rows.len()
+        while ri < rlen {
+            let pid = rows[ri].person_id
+            let r_start = ri
+            while ri < rlen && rows[ri].person_id == pid {
+                ri += 1u64
+            }
+            let upid = pid.to_u64()
+            if upid >= dense_cap || !candidates.contains(pid.to_u32()) {
+                continue
+            }
+            let slot_i = p_slot[upid]
+            if slot_i < 0i64 { continue }
+            let slot = slot_i.to_u64()
+            let off = p_offsets[slot]
+            let cnt = p_lens[slot]
+            let person_hit = false
+            let scan = r_start
+            for k in 0..cnt {
+                let idx = off + k
+                if !active_alive[idx] { continue }
+                let t0_val = active_t0[idx]
+                let last_val = active_last[idx]
+                while scan < ri && rows[scan].ts_ms < last_val {
+                    scan += 1u64
+                }
+                if scan < ri && (rows[scan].ts_ms - t0_val) <= win_ms {
+                    active_last[idx] = rows[scan].ts_ms
+                    person_hit = true
+                } else {
+                    active_alive[idx] = false
+                }
+            }
+            if person_hit {
+                matched_persons += 1u64
+            }
+        }
+        let from_prev = if prev_count > 0u64 { (matched_persons.to_f64() * 100.0) / prev_count.to_f64() } else { 0.0 }
+        let from_first = if first_actual > 0u64 { (matched_persons.to_f64() * 100.0) / first_actual.to_f64() } else { 0.0 }
+        step_results.push(FunnelStepResult {
+            step: s_idx + 1u64,
+            event_name: steps[s_idx].clone(),
+            count: matched_persons,
+            conversion_from_prev: from_prev,
+            conversion_from_first: from_first,
+        })
+        prev_count = matched_persons
+    }
+
+    let elapsed_ms = (std.sys.Clock.now() - t0_clock).to_f64() / 1_000_000.0
+    FunnelResult { days: d, window_hours: wh, query_ms: elapsed_ms, steps: step_results }
+}
+
+/// Public wrapper keeping existing signature (uses default project id = 1).
+pub fn run_funnel(steps: [str], days: u64, window_hours: u64, now_ms: i64, _sip_key: std.crypto.SipKey) -> FunnelResult needs { sql.Db, std.sys.Clock } fails { sql.Error, GaugeError } {
+    run_funnel_for_project(1i64, steps, days, window_hours, now_ms)?
+}
+
+/// Compute cohort retention matrix using Roaring bitmap intersections.
+/// unit = "day" or "week". Includes today_ymd cleanly.
+pub fn get_retention(start_event: str, return_event: str, periods: u64, unit: str, now_ms: i64, sip_key: std.crypto.SipKey) -> RetentionResult needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let t0 = std.sys.Clock.now()
+    let p = if periods == 0u64 { 6u64 } else if periods > 14u64 { 14u64 } else { periods }
+    let is_week = unit == "week"
+    let step_days = if is_week { 7i64 } else { 1i64 }
+    let today_ymd = ymd_from_ms(now_ms)
+    let start_ymd = add_days_ymd(today_ymd, -((p.to_i64() * step_days) - 1i64))
+
+    let start_rows = sql.query_as<SketchDbRow>(
+        "SELECT day_ymd, event_name, sketch_blob, bitmap_blob, event_count FROM daily_sketches WHERE event_name = ? AND day_ymd >= ? AND day_ymd <= ?",
+        [sql.text(start_event), sql.int(start_ymd), sql.int(today_ymd)],
+    )?
+    let ret_rows = sql.query_as<SketchDbRow>(
+        "SELECT day_ymd, event_name, sketch_blob, bitmap_blob, event_count FROM daily_sketches WHERE event_name = ? AND day_ymd >= ? AND day_ymd <= ?",
+        [sql.text(return_event), sql.int(start_ymd), sql.int(today_ymd)],
+    )?
+
+    let start_by_day = std.SecureMap.with_key<str, bitmap.Roaring>(sip_key)
+    let ret_by_day = std.SecureMap.with_key<str, bitmap.Roaring>(sip_key)
+    for r in start_rows {
+        if r.bitmap_blob.len() > 0u64 {
+            let b = bitmap.Roaring.decode_portable(r.bitmap_blob.view_of()) catch { _ => continue }
+            if !start_by_day.contains("${r.day_ymd}") {
+                start_by_day.insert("${r.day_ymd}", bitmap.Roaring.new())
+            }
+            if start_by_day.index_of_str_opt("${r.day_ymd}") is .Some(idx) {
+                start_by_day.with_value_mut(idx) { m => m.union_with(b) }
+            }
+        }
+    }
+    for r in ret_rows {
+        if r.bitmap_blob.len() > 0u64 {
+            let b = bitmap.Roaring.decode_portable(r.bitmap_blob.view_of()) catch { _ => continue }
+            if !ret_by_day.contains("${r.day_ymd}") {
+                ret_by_day.insert("${r.day_ymd}", bitmap.Roaring.new())
+            }
+            if ret_by_day.index_of_str_opt("${r.day_ymd}") is .Some(idx) {
+                ret_by_day.with_value_mut(idx) { m => m.union_with(b) }
+            }
+        }
+    }
+
+    let rows = Vec.with_capacity<RetentionRow>(p)
+    for c_idx in 0..p {
+        let cohort_start_day = add_days_ymd(start_ymd, c_idx.to_i64() * step_days)
+        let cohort_bmp = bitmap.Roaring.new()
+        for d_off in 0..step_days {
+            let day = add_days_ymd(cohort_start_day, d_off)
+            if day > today_ymd { break }
+            if start_by_day.get_cloned("${day}") is .Some(db) {
+                cohort_bmp.union_with(db)
+            }
+        }
+        let cohort_size = cohort_bmp.len()
+        let retained = Vec.with_capacity<u64>(p - c_idx)
+        let pct = Vec.with_capacity<f64>(p - c_idx)
+        for k_idx in 0..(p - c_idx) {
+            let win_start = add_days_ymd(cohort_start_day, k_idx.to_i64() * step_days)
+            let ret_bmp = bitmap.Roaring.new()
+            for d_off in 0..step_days {
+                let day = add_days_ymd(win_start, d_off)
+                if day > today_ymd { break }
+                if ret_by_day.get_cloned("${day}") is .Some(db) {
+                    ret_bmp.union_with(db)
+                }
+            }
+            let hit = bitmap.Roaring.intersection_count(cohort_bmp, ret_bmp)
+            retained.push(hit)
+            let rate = if cohort_size > 0u64 { (hit.to_f64() * 100.0) / cohort_size.to_f64() } else { 0.0 }
+            pct.push(rate)
+        }
+        rows.push(RetentionRow {
+            cohort_ymd: cohort_start_day,
+            cohort_size: cohort_size,
+            retained: retained,
+            pct: pct,
+        })
+    }
+
+    let elapsed_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+    RetentionResult {
+        start_event: start_event.clone(),
+        return_event: return_event.clone(),
+        periods: p,
+        unit: if is_week { "week" } else { "day" },
+        query_ms: elapsed_ms,
+        rows: rows,
+    }
+}
+
+/// Property breakdown for top values of a given property key across recent events.
+pub fn get_property_breakdown(event_name: str, prop_key: str, days: u64, now_ms: i64, sip_key: std.crypto.SipKey) -> Vec<BreakdownItem> needs { sql.Db } fails { sql.Error } {
+    let d = if days == 0u64 { 7u64 } else { days }
+    let start_ms = now_ms - (d.to_i64() * 86400i64 * 1000i64)
+    let rows: Vec<PropsRow> = if !event_name.is_empty() {
+        sql.query_as<PropsRow>(
+            "SELECT props_json FROM events WHERE event_name = ? AND ts_ms >= ? ORDER BY ts_ms DESC LIMIT 20000",
+            [sql.text(event_name), sql.int(start_ms)],
+        )?
+    } else {
+        sql.query_as<PropsRow>(
+            "SELECT props_json FROM events WHERE ts_ms >= ? ORDER BY ts_ms DESC LIMIT 20000",
+            [sql.int(start_ms)],
+        )?
+    }
+    let counts = std.SecureMap.with_key<str, u64>(sip_key)
+    for r in rows {
+        let m = parse_json_object_raw(r.props_json, sip_key) catch { _ => continue }
+        let val = raw_map_str(m, prop_key)
+        if val.is_empty() { val = "(none)" }
+        let c = counts.get_cloned(val) ?? 0u64
+        counts.insert(val, c + 1u64)
+    }
+    let items = Vec.new<BreakdownItem>()
+    counts.for_each { k, v =>
+        items.push(BreakdownItem { value: k.clone(), count: v })
+    }
+    items.sort_by { a, b =>
+        if b.count > a.count { Ordering.Greater } else if b.count < a.count { Ordering.Less } else { Ordering.Equal }
+    }
+    if items.len() > 20u64 {
+        items.slice(0u64, 20u64)
+    } else {
+        items
+    }
+}
+
+/// Export events as RFC 4180 CSV using Blood's `csv` package.
+pub fn export_events_csv(events: [EventRecord]) -> str {
+    let opts = csv.Options.rfc4180()
+    let out = std.bytes.Bytes.new()
+    out.push_str("id,event_uuid,event_name,person_id,distinct_id,ts_ms,props_json\n")
+    for i in 0..events.len {
+        let ev = events[i]
+        out.push_i64(ev.id)
+        out.push_byte(44u8)
+        csv.write_field(mut out, std.bytes.of_str(ev.event_uuid).view_of(), opts)
+        out.push_byte(44u8)
+        csv.write_field(mut out, std.bytes.of_str(ev.event_name).view_of(), opts)
+        out.push_byte(44u8)
+        out.push_i64(ev.person_id)
+        out.push_byte(44u8)
+        csv.write_field(mut out, std.bytes.of_str(ev.distinct_id).view_of(), opts)
+        out.push_byte(44u8)
+        out.push_i64(ev.ts_ms)
+        out.push_byte(44u8)
+        csv.write_field(mut out, std.bytes.of_str(ev.props_json).view_of(), opts)
+        out.push_byte(10u8)
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Export events as NDJSON.
+pub fn export_events_ndjson(events: [EventRecord]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..events.len {
+        let line = std.json.encode(events[i])
+        out.push_str(line)
+        out.push_byte(10u8)
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}

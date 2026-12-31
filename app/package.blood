@@ -1,0 +1,25 @@
+Package {
+    name: "bloodgauge"
+    version: "0.1.0"
+    entry: "bloodgauge.main"
+    caps: [.Fs, .Clock, .Random, .Env, .Stdio, .Net, .Process, .Scheduler]
+    test_caps: [.Fs, .Clock, .Random, .Env, .Stdio]
+    deps: [
+        Dep { name: "bloodgauge.core", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+        Dep { name: "bloodgauge.mcp", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+        Dep { name: "bloodgauge.bench", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Net, .Clock, .Fs, .Random, .Process, .Scheduler] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sketch", source: .Blood }
+        Dep { name: "bitmap", source: .Blood }
+        Dep { name: "cache", source: .Blood, caps: [.Clock] }
+        Dep { name: "ratelimit", source: .Blood, caps: [.Clock] }
+        Dep { name: "metrics", source: .Blood }
+        Dep { name: "csv", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "config", source: .Blood, caps: [.Fs, .Env] }
+        Dep { name: "toml", source: .Blood }
+    ]
+}
