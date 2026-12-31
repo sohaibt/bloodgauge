@@ -13,7 +13,7 @@ Bloodgauge is an independent project. It is not made by, or connected to, PostHo
 ## Highlights
 
 - **Single native binary:** `5.9 MB` release binary on macOS Apple Silicon (zero Node, JVM, Python, ClickHouse, Kafka, or Redis required).
-- **Works with PostHog SDKs for the basics:** events, identify, and on/off feature flags. See the [compatibility matrix](#compatibility-matrix-v1) for what is missing. Checked by hand with `posthog-node`; the repo has no automated SDK test yet (Capture V1 `/i/v1/analytics/events` over gzip, plus classic `/capture/`, `/e/`, `/batch/`, `/i/v0/e/`, `/identify`, `/flags/?v=2`, and `/decide/?v=3`).
+- **Works with PostHog SDKs for the basics:** events, identify, and on/off feature flags. See the [compatibility matrix](#compatibility-matrix-v1) for what is missing. Tested with `posthog-node` 6.15.0 on Linux (`scripts/test_posthog_node.mjs`). That version uses Capture V1 `/i/v1/analytics/events` over gzip and `/flags/`. The server also accepts the classic `/capture/`, `/e/`, `/batch/`, `/i/v0/e/`, `/identify`, and `/decide/?v=3`.
 - **Low memory footprint:** `7.41 MB` idle server RSS.
 - **Fast analytics primitives:** `sketch.HyperLogLog` for DAU/WAU/MAU, `bitmap.Roaring` for cohort retention and funnel candidate pruning, `cache.Cache` for in-memory feature flags, `ratelimit.AtomicLimiter` for GCRA rate limiting, and `metrics.Registry` for Prometheus `/metrics`.
 - **Embedded dashboard:** 6 views (Overview, Funnels, Retention, Live Events & Persons, Feature Flags, Setup Wizard) served directly from the binary with zero external CDN requests.
@@ -22,7 +22,7 @@ Bloodgauge is an independent project. It is not made by, or connected to, PostHo
 
 ## Measured Benchmarks (Apple Silicon)
 
-Most numbers come from `./build/bloodgauge bench --events 1000000 --users 50000 --seed 1` on macOS arm64. Memory numbers come from `ps` and `/usr/bin/time -l`. The live HTTP row was measured by hand, and the repo has no script for it yet.
+Most numbers come from `./build/bloodgauge bench --events 1000000 --users 50000 --seed 1` on macOS arm64. Memory numbers come from `ps` and `/usr/bin/time -l`. The live HTTP row was measured on the maintainer's Mac. On a 4-core Linux server (Intel Xeon, 2.1 GHz), `scripts/bench_http.py` measured about `14,000 events/sec`, with all 50,000 events saved.
 
 | Metric | Measured Value |
 |---|---|
@@ -130,6 +130,13 @@ blood test
 python3 scripts/test_http_e2e.py ./build/bloodgauge
 python3 scripts/test_mcp_e2e.py ./build/bloodgauge
 python3 scripts/test_regressions_e2e.py ./build/bloodgauge
+
+# Real posthog-node package (needs Node 22.22 or later)
+npm install --no-save --ignore-scripts posthog-node@6.15.0
+node scripts/test_posthog_node.mjs ./build/bloodgauge
+
+# Live HTTP speed
+python3 scripts/bench_http.py ./build/bloodgauge
 ```
 
 ## License
