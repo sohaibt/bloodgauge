@@ -55,10 +55,14 @@ pub fn dispatch_project_m4(
         return .Some(json_resp(200u16, "{\"deleted\":${if deleted { "true" } else { "false" }}}", false))
     }
 
-    // Postgres replica status (password strictly redacted)
+    // Postgres replica status (password strictly redacted) & manual/async catch-up sync
     if method == http.Method.Get && (sub == "/postgres/status" || sub == "/postgres/status/") {
         let st_pg = bloodgauge.postgres.get_status(pg_url, st.root_dir)
         return .Some(json_resp(200u16, std.json.encode(st_pg), false))
+    }
+    if method == http.Method.Post && (sub == "/postgres/sync" || sub == "/postgres/sync/") {
+        let (ok, synced, err) = bloodgauge.postgres.sync_pending(pg_url, st, proj_id, tnow)
+        return .Some(json_resp(200u16, "{\"ok\":${if ok { "true" } else { "false" }},\"synced\":${synced},\"error\":${std.json.encode(err)}}", false))
     }
 
     // Live SSE event stream snapshot (text/event-stream)

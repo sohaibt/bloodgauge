@@ -14,6 +14,8 @@ Package {
         Dep { name: "bloodgauge.errors", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
         Dep { name: "bloodgauge.ai", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
         Dep { name: "bloodgauge.alerts", caps: [.Fs, .Clock, .Random, .Env, .Stdio, .Net] }
+        Dep { name: "bloodgauge.replays", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+        Dep { name: "bloodgauge.heatmaps", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
         Dep { name: "bloodgauge.audit", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
         Dep { name: "mcp", source: .Blood }
         Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }

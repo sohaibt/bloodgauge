@@ -148,7 +148,7 @@ pub fn sync_batch(
     let ip = parse_ipv4_u32(cfg.host)
     if ip == 0u32 { return (false, "unresolvable postgres host") }
     let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), cfg.port)
-    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 })) catch {
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1i64, nsec: 0i64 })) catch {
         e => {
             let cp = load_checkpoint(store_root)
             cp.last_error = "connect failed: ${e}"
@@ -207,6 +207,61 @@ pub fn sync_batch(
     }
     save_checkpoint(store_root, cp)
     (ok_all, cp.last_error)
+}
+
+/// Sync all unsynced events (partitions + memtable) beyond `pg_checkpoint.json` idempotently.
+/// Designed to run asynchronously on the server tick or via POST /api/projects/:id/postgres/sync.
+pub fn sync_pending(
+    pg_url: str,
+    store: bloodgauge.columnar.ProjectStore,
+    project_id: str,
+    now_ms: i64,
+) -> (bool, u64, str) needs { std.sys.Fs, std.sys.Net } {
+    if pg_url.trim().is_empty() { return (true, 0u64, "") }
+    let cp = load_checkpoint(store.root_dir)
+    let total_rows = store.total_events()
+    if total_rows <= cp.last_synced_seq {
+        return (true, 0u64, "")
+    }
+    let pending = Vec.new<bloodgauge.columnar.RawEvent>()
+    let cur_idx = 0u64
+    for p in store.parts {
+        let rows = bloodgauge.columnar.read_part_all_mem_rows(p.path) catch { _ => continue }
+        for r in rows {
+            cur_idx += 1u64
+            if cur_idx > cp.last_synced_seq {
+                pending.push(bloodgauge.columnar.RawEvent {
+                    event_uuid: r.event_uuid.clone(),
+                    event_name: r.event_name.clone(),
+                    distinct_id: r.distinct_id.clone(),
+                    anon_distinct_id: "",
+                    ts_ms: r.ts_ms,
+                    props_json: r.props_json.clone(),
+                    set_json: "{}",
+                    set_once_json: "{}",
+                })
+            }
+        }
+    }
+    for r in store.mem_rows {
+        cur_idx += 1u64
+        if cur_idx > cp.last_synced_seq {
+            pending.push(bloodgauge.columnar.RawEvent {
+                event_uuid: r.event_uuid.clone(),
+                event_name: r.event_name.clone(),
+                distinct_id: r.distinct_id.clone(),
+                anon_distinct_id: "",
+                ts_ms: r.ts_ms,
+                props_json: r.props_json.clone(),
+                set_json: "{}",
+                set_once_json: "{}",
+            })
+        }
+    }
+    if pending.is_empty() { return (true, 0u64, "") }
+    let n = pending.len()
+    let (ok, err) = sync_batch(pg_url, store.root_dir, project_id, pending.view_of(), cur_idx, now_ms)
+    (ok, if ok { n } else { 0u64 }, err)
 }
 
 pub fn get_status(pg_url: str, store_root: str) -> PgStatus needs { std.sys.Fs } {

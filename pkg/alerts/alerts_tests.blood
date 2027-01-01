@@ -3,6 +3,10 @@ namespace bloodgauge.alerts
 test "alerts: SSRF blocks metadata and respects allow_local" {
     assert(!is_url_safe("http://169.254.169.254/latest/meta-data/", false))
     assert(!is_url_safe("http://169.254.169.254/latest/meta-data/", true))
+    assert(!is_url_safe("http://evil@169.254.169.254/latest/meta-data/", true))
+    assert(!is_url_safe("http://10.0.0.1/hook", false))
+    assert(!is_url_safe("http://192.168.1.1/hook", false))
+    assert(!is_url_safe("http://172.16.0.1/hook", false))
     assert(!is_url_safe("http://metadata.google.internal/", true))
     assert(!is_url_safe("http://127.0.0.1:9999/hook", false))
     assert(is_url_safe("http://127.0.0.1:9999/hook", true))

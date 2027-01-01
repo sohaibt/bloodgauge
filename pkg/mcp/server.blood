@@ -66,6 +66,34 @@ priv fn arg_str(m: std.SecureMap<str, str>, k: str, fallback: str) -> str {
     if v.is_empty() { fallback.clone() } else { v }
 }
 
+priv fn required_scope(tool_name: str) -> str {
+    match tool_name {
+        "query_hogql" | "run_trends" | "run_funnel" | "run_retention" => "query:read",
+        "list_flags" => "flags:read",
+        "list_experiments" | "list_errors" | "ai_overview" => "events:read",
+        "upsert_flag" => "flags:write",
+        "create_alert" => "alerts:write",
+        "gdpr_delete_person" => "persons:write",
+        _ => "events:read",
+    }
+}
+
+priv fn strip_project_id_json(m: std.SecureMap<str, str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let first = true
+    let _ = m.for_each { k, v =>
+        if k == "project_id" { return }
+        if !first { out.push_byte(44u8) }
+        first = false
+        std.json.push_str_with(mut out, k, std.json.PutStrOptions {})
+        out.push_byte(58u8)
+        out.push_str(v)
+    }
+    out.push_byte(125u8)
+    out.to_str() catch { _ => "{}" }
+}
+
 /// Core 12-tool executor returning `(is_error, text_output)`.
 pub fn exec_tool(
     data_dir: str,
@@ -84,6 +112,7 @@ pub fn exec_tool(
     if !bloodgauge.auth.is_valid_project_id(proj_id) {
         return (true, "invalid project_id")
     }
+    let clean_args = strip_project_id_json(m)
     match tool_name {
         "list_projects" => {
             let pdir = std.path.join(data_dir, "projects")
@@ -186,7 +215,7 @@ pub fn exec_tool(
             if !allow_write {
                 return (true, "upsert_flag denied: write access required (--allow-write on stdio or write/admin scope on HTTP /mcp)")
             }
-            let f_obj = bloodgauge.flags.parse_and_validate_flag(args_json, tnow, sip_key) catch {
+            let f_obj = bloodgauge.flags.parse_and_validate_flag(clean_args, tnow, sip_key) catch {
                 bloodgauge.flags.FlagError.BadInput { msg } => return (true, msg),
                 _ => return (true, "invalid flag payload"),
             }
@@ -204,7 +233,7 @@ pub fn exec_tool(
             if !allow_write {
                 return (true, "create_alert denied: write access required (--allow-write on stdio or write/admin scope on HTTP /mcp)")
             }
-            let rule = bloodgauge.alerts.parse_and_validate_rule(args_json, allow_local_webhooks, tnow, sip_key) catch {
+            let rule = bloodgauge.alerts.parse_and_validate_rule(clean_args, allow_local_webhooks, tnow, sip_key) catch {
                 bloodgauge.alerts.AlertError.BadInput { msg } => return (true, msg),
                 _ => return (true, "invalid alert payload"),
             }
@@ -229,21 +258,28 @@ pub fn exec_tool(
                 _ => return (true, "failed to open project store"),
             }
             let canon = st.tombstone_person(pid_raw, tnow) catch { _ => return (true, "failed to tombstone person") }
+            let replays_s = 0u64
+            let heatmaps_s = 0u64
+            let errors_s = 0u64
             if do_compact {
                 let _ = st.compact_tombstones(tnow) catch { _ => return (true, "compaction failed") }
+                replays_s = bloodgauge.replays.scrub_tombstones(st)
+                heatmaps_s = bloodgauge.heatmaps.scrub_tombstones(st)
+                errors_s = bloodgauge.errors.scrub_tombstones(st)
             }
-            bloodgauge.audit.record(data_dir, proj_id, "mcp", "gdpr_delete", "person", "${canon}", "compact=${do_compact}", tnow)
-            (false, "{\"tombstoned\":true,\"person_id\":${canon},\"compacted\":${if do_compact { "true" } else { "false" }}}")
+            bloodgauge.audit.record(data_dir, proj_id, "mcp", "gdpr_delete", "person", "${canon}", "compact=${do_compact} replays=${replays_s} heatmaps=${heatmaps_s} errors=${errors_s}", tnow)
+            (false, "{\"tombstoned\":true,\"person_id\":${canon},\"compacted\":${if do_compact { "true" } else { "false" }},\"replays_scrubbed\":${replays_s},\"heatmaps_scrubbed\":${heatmaps_s},\"errors_scrubbed\":${errors_s}}")
         },
         _ => (true, "unknown tool: ${tool_name}"),
     }
 }
 
-/// Handle a JSON-RPC 2.0 request string for HTTP `POST /mcp`.
+/// Handle a JSON-RPC 2.0 request string for HTTP `POST /mcp` with strict per-tool & per-project auth.
 pub fn handle_http_jsonrpc(
     data_dir: str,
     default_project: str,
-    allow_write: bool,
+    auth: bloodgauge.auth.AuthRegistry,
+    tok: str,
     allow_local_webhooks: bool,
     sip_key: std.crypto.SipKey,
     body_json: str,
@@ -270,7 +306,38 @@ pub fn handle_http_jsonrpc(
         }
         let tname = bloodgauge.core.raw_map_str(pm, "name")
         let targs = pm.get_cloned_str("arguments") ?? "{}"
-        let (is_err, txt) = exec_tool(data_dir, default_project, allow_write, allow_local_webhooks, sip_key, tname, targs, tnow)
+        let am = bloodgauge.core.parse_json_object_raw(if targs.trim().is_empty() { "{}" } else { targs }, sip_key) catch {
+            _ => return "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":-32602,\"message\":\"invalid arguments\"}}",
+        }
+        let target_proj = arg_str(am, "project_id", default_project)
+        let is_err = false
+        let txt = ""
+        if tname == "list_projects" {
+            let pdir = std.path.join(data_dir, "projects")
+            let allowed = Vec.new<str>()
+            if std.sys.Fs.exists(pdir) catch { _ => false } {
+                let ents = std.sys.Fs.list(pdir) catch { _ => [] }
+                for e in ents {
+                    if auth.authorize(tok, "events:read", e.name) {
+                        allowed.push(e.name.clone())
+                    }
+                }
+            }
+            if allowed.is_empty() && auth.authorize(tok, "events:read", "default") {
+                allowed.push("default")
+            }
+            txt = std.json.encode(allowed)
+        } else {
+            let scope = required_scope(tname)
+            if !bloodgauge.auth.is_valid_project_id(target_proj) || !auth.authorize(tok, scope, target_proj) {
+                is_err = true
+                txt = "unauthorized: scope ${scope} required on project ${target_proj}"
+            } else {
+                let (e, t) = exec_tool(data_dir, default_project, true, allow_local_webhooks, sip_key, tname, targs, tnow)
+                is_err = e
+                txt = t
+            }
+        }
         let tb = std.bytes.Bytes.new()
         std.json.push_str_with(mut tb, txt, std.json.PutStrOptions {})
         let esc = tb.to_str() catch { _ => "\"\"" }

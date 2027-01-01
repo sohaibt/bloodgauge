@@ -73,13 +73,25 @@ pub fn parse_http_url(url: str) -> Option<(str, u16, str)> {
     .Some((host, port, path))
 }
 
-/// SSRF guard: always rejects cloud metadata/link-local (169.254.*); rejects loopback unless allow_local is true.
+@derive(std.Json)
+pub struct WebhookPayload {
+    pub alert_id: str
+    pub rule: str
+    pub rule_type: str
+    pub value: f64
+    pub threshold: f64
+    pub ts_ms: i64
+}
+
+/// SSRF guard: rejects @ userinfo, always blocks cloud metadata/link-local (169.254.*),
+/// and blocks loopback + RFC1918/CGNAT ranges unless allow_local is true.
 pub fn is_url_safe(url: str, allow_local: bool) -> bool {
     let u = url.trim().lower()
     if !u.starts_with("http://") && !u.starts_with("https://") { return false }
     let after = if u.starts_with("https://") { u[8..u.len()].clone() } else { u[7..u.len()].clone() }
     let slash = after.find("/") catch { _ => after.len() }
     let auth = after[0..slash].clone()
+    if auth.contains("@") { return false }
     let colon = auth.find(":") catch { _ => auth.len() }
     let host = auth[0..colon].clone()
     if host.is_empty() { return false }
@@ -88,6 +100,17 @@ pub fn is_url_safe(url: str, allow_local: bool) -> bool {
     }
     if host == "127.0.0.1" || host == "localhost" || host == "0.0.0.0" || host == "[::1]" || host.starts_with("127.") {
         return allow_local
+    }
+    if !allow_local {
+        let oct = host.split(".")
+        if oct.len() == 4u64 {
+            let a = std.num.parse_u64(oct[0]) catch { _ => 999u64 }
+            let b = std.num.parse_u64(oct[1]) catch { _ => 999u64 }
+            if a == 10u64 { return false }
+            if a == 192u64 && b == 168u64 { return false }
+            if a == 172u64 && b >= 16u64 && b <= 31u64 { return false }
+            if a == 100u64 && b >= 64u64 && b <= 127u64 { return false }
+        }
     }
     true
 }
@@ -273,7 +296,14 @@ pub fn evaluate_all(
         }
         let trigger = if r.rule_type == "funnel_drop" { val < r.threshold } else { val >= r.threshold }
         if !trigger { continue }
-        let payload = "{\"alert_id\":\"${r.id}\",\"rule\":\"${r.name}\",\"type\":\"${r.rule_type}\",\"value\":${val},\"threshold\":${r.threshold},\"ts_ms\":${now_ms}}"
+        let payload = std.json.encode(WebhookPayload {
+            alert_id: r.id.clone(),
+            rule: r.name.clone(),
+            rule_type: r.rule_type.clone(),
+            value: val,
+            threshold: r.threshold,
+            ts_ms: now_ms,
+        })
         let (ok, code, msg) = deliver_webhook(r.webhook_url, payload, allow_local)
         let d = AlertDelivery {
             rule_id: r.id.clone(),

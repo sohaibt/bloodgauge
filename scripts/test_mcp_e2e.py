@@ -63,7 +63,7 @@ def main():
 
         # Create a read-only API key
         st, _ = http_req(f"{base}/api/v1/api-keys", {
-            "id": "ro_mcp", "name": "RO", "token": "phx_ro_mcp_key", "scopes": ["events:read"], "projects": ["default"],
+            "id": "ro_mcp", "name": "RO", "token": "phx_ro_mcp_key", "scopes": ["events:read", "query:read", "flags:read"], "projects": ["default"],
         }, ah)
         assert st == 200
 
@@ -90,6 +90,33 @@ def main():
             "params": {"name": "upsert_flag", "arguments": {"key": "mcp_flag", "active": True}},
         }, roh)
         assert st == 200 and w_denied["result"]["isError"] is True
+
+        # 3b. flags:write-only key CAN upsert_flag WITH project_id, DENIED gdpr_delete_person/create_alert/cross-project
+        st, _ = http_req(f"{base}/api/v1/api-keys", {
+            "id": "fw_mcp", "name": "FlagWriter", "token": "phx_fw_mcp_key", "scopes": ["flags:write", "flags:read"], "projects": ["default"],
+        }, ah)
+        assert st == 200
+        fwh = {"Authorization": "Bearer phx_fw_mcp_key"}
+        st, fw_ok = http_req(f"{base}/mcp", {
+            "jsonrpc": "2.0", "id": 31, "method": "tools/call",
+            "params": {"name": "upsert_flag", "arguments": {"project_id": "default", "key": "scoped_flag", "active": True}},
+        }, fwh)
+        assert st == 200 and fw_ok["result"]["isError"] is False, f"flags:write should allow upsert_flag: {fw_ok}"
+        st, fw_del = http_req(f"{base}/mcp", {
+            "jsonrpc": "2.0", "id": 32, "method": "tools/call",
+            "params": {"name": "gdpr_delete_person", "arguments": {"project_id": "default", "person_id": 1}},
+        }, fwh)
+        assert st == 200 and fw_del["result"]["isError"] is True, f"flags:write must NOT allow gdpr_delete_person: {fw_del}"
+        st, fw_al = http_req(f"{base}/mcp", {
+            "jsonrpc": "2.0", "id": 33, "method": "tools/call",
+            "params": {"name": "create_alert", "arguments": {"project_id": "default", "id": "a_no", "rule_type": "event_threshold", "webhook_url": "https://example.com/h"}},
+        }, fwh)
+        assert st == 200 and fw_al["result"]["isError"] is True, f"flags:write must NOT allow create_alert: {fw_al}"
+        st, fw_xp = http_req(f"{base}/mcp", {
+            "jsonrpc": "2.0", "id": 34, "method": "tools/call",
+            "params": {"name": "upsert_flag", "arguments": {"project_id": "other_proj", "key": "xp_flag", "active": True}},
+        }, fwh)
+        assert st == 200 and fw_xp["result"]["isError"] is True, f"cross-project access must be denied: {fw_xp}"
 
         # 4. Admin key can run write tool
         st, w_ok = http_req(f"{base}/mcp", {

@@ -215,9 +215,6 @@ priv fn handle_ingest(
     let res_opt = try store.ingest_batch(raw_events.view_of(), tnow, false)
     if res_opt is .Ok(_) {
         index_m3_events(store, raw_events.view_of(), h.sip_key)
-        if !h.cfg.postgres_url.trim().is_empty() {
-            let _ = bloodgauge.postgres.sync_batch(h.cfg.postgres_url, store.root_dir, proj.id, raw_events.view_of(), h.seq_counter, tnow)
-        }
     }
     put_store(mut h, proj.id, move store)
     let res = match res_opt {
@@ -462,13 +459,12 @@ priv fn dispatch(mut h: GaugeHandler, req: http.WireRequest, body_bytes: [u8], r
 
     if method == http.Method.Post && (path == "/mcp" || path == "/mcp/") {
         let tok = extract_auth_token(req, rx)
-        if !h.auth.authorize(tok, "events:read", "default") {
+        if !h.auth.authorize(tok, "events:read", "default") && !h.auth.authorize(tok, "flags:read", "default") && !h.auth.authorize(tok, "query:read", "default") && !h.auth.authorize(tok, "flags:write", "default") && !h.auth.authorize(tok, "alerts:write", "default") && !h.auth.authorize(tok, "persons:write", "default") && !h.auth.authorize(tok, "admin:*", "default") {
             return err_json(401u16, "unauthorized", false)
         }
-        let can_write = h.auth.authorize(tok, "admin:*", "default") || h.auth.authorize(tok, "flags:write", "default")
         let txt = std.text.from_utf8_slice(body_bytes) catch { _ => return err_json(400u16, "invalid UTF-8", false) }
         let out = bloodgauge.mcp.handle_http_jsonrpc(
-            h.cfg.data_dir, "default", can_write, h.cfg.allow_local_webhooks,
+            h.cfg.data_dir, "default", h.auth, tok, h.cfg.allow_local_webhooks,
             h.sip_key, txt, now_ms(),
         )
         return json_resp(200u16, out, false)
@@ -502,7 +498,7 @@ priv fn dispatch(mut h: GaugeHandler, req: http.WireRequest, body_bytes: [u8], r
             return err_json(404u16, "project not found", false)
         }
         let tok = extract_auth_token(req, rx)
-        let req_scope = if sub.starts_with("/audit_log") {
+        let req_scope = if sub.starts_with("/audit_log") || sub.starts_with("/postgres/sync") {
             "admin:*"
         } else if sub.starts_with("/alerts") {
             if method == http.Method.Get { "events:read" } else { "alerts:write" }
@@ -1264,6 +1260,10 @@ pub fn run_server(cfg: ServerConfig) -> u8 needs { std.sys.Fs, std.sys.Net, std.
                 for pid in pids {
                     if handler.stores.remove(pid) is .Some(st) {
                         let _ = try st.tick(tnow)
+                        if !handler.cfg.postgres_url.trim().is_empty() {
+                            let _ = bloodgauge.postgres.sync_pending(handler.cfg.postgres_url, st, pid, tnow)
+                        }
+                        let _ = bloodgauge.alerts.evaluate_all(st, handler.cfg.allow_local_webhooks, tnow)
                         handler.stores.insert(pid.clone(), move st)
                     }
                 }

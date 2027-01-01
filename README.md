@@ -34,7 +34,7 @@ python3 scripts/bench_10q.py build/bloodgauge 1000000 50000
 
 ```sh
 # Build release binary
-BLOOD_CC=/usr/bin/clang blood build bloodgauge.main --opt z --lto full -o build/bloodgauge
+BLOOD_CC=/usr/bin/clang blood build app/main.blood --release --opt z --lto full -o build/bloodgauge
 
 # Seed 300,000 realistic events and launch dashboard on http://127.0.0.1:8080
 ./build/bloodgauge demo --port 8080

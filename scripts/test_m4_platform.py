@@ -137,12 +137,16 @@ def main():
             except Exception:
                 time.sleep(0.05)
 
-        # 1. SSRF blocks cloud metadata even with --allow-local-webhooks
-        st, _ = req(f"{base}/api/projects/default/alerts/", "POST", {
-            "id": "ssrf1", "rule_type": "event_threshold",
-            "webhook_url": "http://169.254.169.254/latest/meta-data/", "threshold": 1,
-        }, ah)
-        assert st == 400, f"expected 400 SSRF block, got {st}"
+        # 1. SSRF blocks cloud metadata + @ userinfo even with --allow-local-webhooks
+        for bad_url in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://evil@169.254.169.254/latest/meta-data/",
+        ]:
+            st, _ = req(f"{base}/api/projects/default/alerts/", "POST", {
+                "id": "ssrf1", "rule_type": "event_threshold",
+                "webhook_url": bad_url, "threshold": 1,
+            }, ah)
+            assert st == 400, f"expected 400 SSRF block for {bad_url}, got {st}"
 
         # 2. Webhook alert fires once, cooldown suppresses second immediate eval
         st, _ = req(f"{base}/api/projects/default/alerts/", "POST", {
@@ -165,7 +169,9 @@ def main():
         st, sse = req(f"{base}/api/projects/default/stream", "GET", headers=ah)
         assert st == 200 and "event: metric" in sse and "signup" in sse
 
-        # 4. Postgres PGv3 sync + password strictly redacted in status
+        # 4. Postgres PGv3 non-blocking catch-up sync + password strictly redacted in status
+        st, sync_res = req(f"{base}/api/projects/default/postgres/sync", "POST", {}, ah)
+        assert st == 200 and json.loads(sync_res)["ok"] is True
         assert any("CREATE TABLE IF NOT EXISTS bloodgauge_events" in q for q in pg_queries)
         assert sum(1 for q in pg_queries if q.startswith("INSERT INTO bloodgauge_events")) >= 2
         st, pg_st_raw = req(f"{base}/api/projects/default/postgres/status", "GET", headers=ah)
