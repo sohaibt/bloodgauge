@@ -1008,6 +1008,13 @@ pub fn run_hogql(
     }
 
     let st = pq.root
+    // Never silently ignore parsed clauses not yet executed
+    if !st.ctes.is_empty() {
+        fail SqlError.Semantic { msg: "WITH CTEs are not yet supported in this query engine" }
+    }
+    if st.from_subquery.is_some() {
+        fail SqlError.Semantic { msg: "FROM subqueries are not yet supported in this query engine" }
+    }
     // Reject unknown table names explicitly with 400 Semantic error
     if st.from_table != "events" && st.from_table != "persons" && st.from_table != "sessions" {
         fail SqlError.Semantic { msg: "unknown table: ${st.from_table}" }
@@ -1058,10 +1065,148 @@ pub fn run_hogql(
     // Pre-find aggregate call specs in SELECT items
     let agg_count = if is_agg { st.items.len() } else { 0u64 }
 
-    if st.from_table == "persons" {
+    if st.from_table == "sessions" {
+        let sess_idx = std.SecureMap.with_key<str, u64>(store.sip_key)
+        let s_ids = Vec.new<str>()
+        let s_pids = Vec.new<u64>()
+        let s_start = Vec.new<i64>()
+        let s_end = Vec.new<i64>()
+        let s_ev_cnt = Vec.new<u64>()
+        let s_pv_cnt = Vec.new<u64>()
+        let s_entry = Vec.new<str>()
+        let s_exit = Vec.new<str>()
+
+        // Accumulate session metrics from memtable
+        for i in 0..store.mem_rows.len() {
+            let r = store.mem_rows[i]
+            let canon = store.people.canonical_readonly(r.person_id)
+            if has_tombs && store.people.is_tombstoned(canon) { continue }
+            let pm = bloodgauge.columnar.parse_top_level_props(r.props_json, store.sip_key)
+            let sid = match pm.get_cloned_str("$$session_id") {
+                .Some(rv) => bloodgauge.columnar.unquote_prop_value(rv),
+                .None => continue,
+            }
+            if sid.is_empty() { continue }
+            let url = match pm.get_cloned_str("$$current_url") {
+                .Some(rv) => bloodgauge.columnar.unquote_prop_value(rv),
+                .None => "",
+            }
+            let is_pv = r.event_name == "$$pageview"
+            let idx = match sess_idx.get_cloned_str(sid) {
+                .Some(ex) => ex,
+                .None => {
+                    let ni = s_ids.len()
+                    sess_idx.insert(sid.clone(), ni)
+                    s_ids.push(sid)
+                    s_pids.push(canon)
+                    s_start.push(r.ts_ms)
+                    s_end.push(r.ts_ms)
+                    s_ev_cnt.push(0u64)
+                    s_pv_cnt.push(0u64)
+                    s_entry.push(url.clone())
+                    s_exit.push(url.clone())
+                    ni
+                },
+            }
+            if r.ts_ms < s_start[idx] {
+                s_start[idx] = r.ts_ms
+                if !url.is_empty() { s_entry[idx] = url.clone() }
+            }
+            if r.ts_ms >= s_end[idx] {
+                s_end[idx] = r.ts_ms
+                if !url.is_empty() { s_exit[idx] = url }
+            }
+            s_ev_cnt[idx] += 1u64
+            if is_pv { s_pv_cnt[idx] += 1u64 }
+        }
+
+        // Accumulate session metrics from v3 partitions (reading ONLY $session_id & $current_url!)
+        for pi in 0..store.parts.len() {
+            let pm = store.parts[pi]
+            let hdr = match (try bloodgauge.columnar.read_part_header(pm.path)) { .Ok(h) => h, .Err(_) => continue }
+            let sid_col_opt = bloodgauge.columnar.read_part_prop_column_at(pm.path, hdr, "$$session_id") catch { _ => .None }
+            let .Some(sid_col) = sid_col_opt else { continue }
+            let ts_col = bloodgauge.columnar.read_part_ts_col(pm.path, hdr) catch { _ => continue }
+            let pid_col = bloodgauge.columnar.read_part_person_col(pm.path, hdr) catch { _ => continue }
+            let ev_col = bloodgauge.columnar.read_part_event_col(pm.path, hdr) catch { _ => continue }
+            let url_col_opt = bloodgauge.columnar.read_part_prop_column_at(pm.path, hdr, "$$current_url") catch { _ => .None }
+            let pv_code = bloodgauge.insights.find_dict_code(ev_col, "$$pageview")
+            for r_idx in 0..hdr.row_count {
+                let sid = bloodgauge.insights.prop_val_at(sid_col, r_idx)
+                if sid.is_empty() { continue }
+                let canon = store.people.canonical_readonly(pid_col[r_idx])
+                if has_tombs && store.people.is_tombstoned(canon) { continue }
+                let t = ts_col[r_idx]
+                let url = match url_col_opt {
+                    .Some(uc) => bloodgauge.insights.prop_val_at(uc, r_idx),
+                    .None => "",
+                }
+                let is_pv = match pv_code { .Some(pc) => ev_col.codes[r_idx] == pc, .None => false }
+                let idx = match sess_idx.get_cloned_str(sid) {
+                    .Some(ex) => ex,
+                    .None => {
+                        let ni = s_ids.len()
+                        sess_idx.insert(sid.clone(), ni)
+                        s_ids.push(sid)
+                        s_pids.push(canon)
+                        s_start.push(t)
+                        s_end.push(t)
+                        s_ev_cnt.push(0u64)
+                        s_pv_cnt.push(0u64)
+                        s_entry.push(url.clone())
+                        s_exit.push(url.clone())
+                        ni
+                    },
+                }
+                if t < s_start[idx] {
+                    s_start[idx] = t
+                    if !url.is_empty() { s_entry[idx] = url.clone() }
+                }
+                if t >= s_end[idx] {
+                    s_end[idx] = t
+                    if !url.is_empty() { s_exit[idx] = url }
+                }
+                s_ev_cnt[idx] += 1u64
+                if is_pv { s_pv_cnt[idx] += 1u64 }
+            }
+        }
+
+        for si in 0..s_ids.len() {
+            let dur_s = if s_end[si] >= s_start[si] { (s_end[si] - s_start[si]) / 1000i64 } else { 0i64 }
+            let rp: Vec<(str, str)> = [
+                ("session_id", s_ids[si].clone()),
+                ("start_ts", "${s_start[si] / 1000i64}"),
+                ("end_ts", "${s_end[si] / 1000i64}"),
+                ("duration_s", "${dur_s}"),
+                ("event_count", "${s_ev_cnt[si]}"),
+                ("pageview_count", "${s_pv_cnt[si]}"),
+                ("entry_url", s_entry[si].clone()),
+                ("exit_url", s_exit[si].clone()),
+            ]
+            process_row(
+                RowCtx {
+                    seq_id: (si + 1u64).to_i64(),
+                    ts_ms: s_start[si],
+                    person_id: s_pids[si],
+                    event_name: "session",
+                    distinct_id: s_ids[si].clone(),
+                    event_uuid: "",
+                    props_json: "{}",
+                    props_map: .None,
+                    person_props_json: "{}",
+                    person_props_map: .None,
+                    row_props: rp,
+                },
+                pq, st, params, cohort_map, now_ms, store.sip_key, is_agg, if early_limit { lim } else { MAX_GROUPS }, agg_count,
+                mut raw_rows, mut groups_idx, mut group_keys_vals, mut group_aggs,
+            )
+        }
+    } else if st.from_table == "persons" {
+        let seen_persons = Set.new<u64>()
         let _ = store.people.person_distinct_ids.for_each { pid, dids =>
             let canon = store.people.canonical_readonly(pid)
             if store.people.is_tombstoned(canon) { return () }
+            if !seen_persons.insert(canon) { return () }
             let first_did = if dids.len() > 0u64 { dids[0].clone() } else { "" }
             let pj = store.people.props.lookup(canon) ?? "{}"
             process_row(
@@ -1210,6 +1355,61 @@ pub fn run_hogql(
             }
         }
         final_rows = dedup_rows
+    }
+
+    // Evaluate HAVING clause on aggregated groups (supports column aliases and aggregate calls)
+    if is_agg && st.having_expr is .Some(he) {
+        let kept = Vec.with_capacity<Vec<Val>>(final_rows.len())
+        for rv in final_rows {
+            let rp = Vec.with_capacity<(str, str)>(cols.len())
+            for ci in 0..cols.len() {
+                rp.push((cols[ci].clone(), rv[ci].as_str()))
+            }
+            let hrow = RowCtx {
+                seq_id: 0i64,
+                ts_ms: 0i64,
+                person_id: 0u64,
+                event_name: "",
+                distinct_id: "",
+                event_uuid: "",
+                props_json: "{}",
+                props_map: .None,
+                person_props_json: "{}",
+                person_props_map: .None,
+                row_props: rp,
+            }
+            // Rewrite aggregate call match: if HAVING references an agg matching a SELECT item, read its computed value
+            let pass = match pq.exprs[he] {
+                Expr.Binary { op, left, right } => {
+                    let lv = match pq.exprs[left] {
+                        Expr.Call { name: cn, distinct: _, args: _ } => {
+                            let found_v = Val.Null
+                            for ci in 0..st.items.len() {
+                                if match pq.exprs[st.items[ci].expr] { Expr.Call { name: scn, .. } => scn == cn, _ => false } {
+                                    found_v = rv[ci].clone()
+                                    break
+                                }
+                            }
+                            found_v
+                        },
+                        _ => eval_expr(pq, left, hrow, params, cohort_map, now_ms, store.sip_key),
+                    }
+                    let rv_val = eval_expr(pq, right, hrow, params, cohort_map, now_ms, store.sip_key)
+                    match op {
+                        "=" => val_eq(lv, rv_val),
+                        "!=" => !val_eq(lv, rv_val),
+                        "<" => val_cmp(lv, rv_val) == Ordering.Less,
+                        "<=" => val_cmp(lv, rv_val) != Ordering.Greater,
+                        ">" => val_cmp(lv, rv_val) == Ordering.Greater,
+                        ">=" => val_cmp(lv, rv_val) != Ordering.Less,
+                        _ => false,
+                    }
+                },
+                _ => eval_expr(pq, he, hrow, params, cohort_map, now_ms, store.sip_key).as_bool(),
+            }
+            if pass { kept.push(rv.clone()) }
+        }
+        final_rows = kept
     }
 
     if st.order_by.len() == 1u64 {

@@ -228,6 +228,33 @@ def main():
             st, grps = req("GET", "/api/projects/default/groups/")
             assert st == 200 and len(grps) == 1, grps
 
+            # 36b: HAVING clause (alias + aggregate call) + FROM sessions + CTE 400 rejection
+            r_hav = hogql("SELECT event, count() AS c FROM events GROUP BY event HAVING c > 3 ORDER BY c DESC")
+            assert r_hav["results"] == [["signup", 7]], f"HAVING alias failed: {r_hav}"
+            r_hav2 = hogql("SELECT event, count() AS c FROM events GROUP BY event HAVING count() >= 3 ORDER BY c DESC")
+            assert len(r_hav2["results"]) == 3, f"HAVING count() failed: {r_hav2}"
+            st_cte, _ = req("POST", "/api/projects/default/query/", {"query": {"kind": "HogQLQuery", "query": "WITH x AS (SELECT event FROM events) SELECT event FROM x"}})
+            assert st_cte == 400, f"expected 400 for unsupported CTE, got {st_cte}"
+
+            # 36c: Real FROM sessions + /identify merge verified in both FunnelsQuery and uniq(person_id)
+            st, _ = req("POST", "/batch/", {"api_key": API_KEY, "batch": [
+                {"uuid": "sess-1", "event": "$pageview", "distinct_id": "anon_m1", "timestamp": iso(today_0 + 100), "properties": {"$session_id": "s_alpha", "$current_url": "https://app.example.com/landing"}},
+                {"uuid": "sess-2", "event": "m_step2", "distinct_id": "user_m1", "timestamp": iso(today_0 + 200), "properties": {"$session_id": "s_alpha", "$current_url": "https://app.example.com/done"}},
+                {"uuid": "sess-3", "event": "$identify", "distinct_id": "user_m1", "timestamp": iso(today_0 + 210), "properties": {"$anon_distinct_id": "anon_m1"}},
+            ]})
+            assert st == 200
+            r_sess = hogql("SELECT session_id, event_count, duration_s, entry_url, exit_url FROM sessions WHERE session_id = 's_alpha'")
+            assert r_sess["row_count"] == 1, f"FROM sessions failed: {r_sess}"
+            assert int(r_sess["results"][0][1]) == 2 and int(r_sess["results"][0][2]) == 100, f"session metrics wrong: {r_sess}"
+            assert r_sess["results"][0][3] == "https://app.example.com/landing" and r_sess["results"][0][4] == "https://app.example.com/done", r_sess
+
+            r_uniq_m = hogql("SELECT uniq(person_id) FROM events")
+            assert r_uniq_m["results"] == [[7]], f"expected 7 canonical unique users after merge (6 + 1 merged), got {r_uniq_m}"
+            st, fn_m = req("POST", "/api/projects/default/query/", {
+                "query": {"kind": "FunnelsQuery", "steps": ["$pageview", "m_step2"], "days": 7, "window_seconds": 3600}
+            })
+            assert st == 200 and [s["count"] for s in fn_m["steps"]] == [1, 1], f"merged funnel failed: {fn_m}"
+
             # 37: Flush to partition and verify GDPR DELETE + physical scrub on disk!
             proc.send_signal(signal.SIGTERM)
             assert proc.wait(timeout=5) == 0
@@ -236,7 +263,7 @@ def main():
                 [BIN, "ask", "SELECT count() FROM events", "--data", td, "--project", "default", "--format", "json"],
                 text=True,
             ).strip()
-            assert json.loads(ask_out)["results"] == [[13]], ask_out
+            assert json.loads(ask_out)["results"] == [[16]], ask_out
 
             proc = start_server(td)
             st, persons = req("GET", "/api/projects/default/persons/?limit=50")
@@ -249,8 +276,8 @@ def main():
             assert st == 200 and dres["tombstoned"] is True and dres["compacted"] is True, dres
 
             # Immediately invisible in HogQL, Trends, Funnels, Retention, and /events/
-            assert hogql("SELECT count() FROM events")["results"] == [[11]]
-            assert hogql("SELECT count() FROM persons")["results"] == [[5]]
+            assert hogql("SELECT count() FROM events")["results"] == [[14]]
+            assert hogql("SELECT count() FROM persons")["results"] == [[6]]
             st, evs_after = req("GET", "/api/projects/default/events/?limit=50")
             assert st == 200 and all(e["person_id"] != vpid for e in evs_after)
             st, fn_after = req("POST", "/api/projects/default/query/", {
