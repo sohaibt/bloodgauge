@@ -22,11 +22,11 @@ QUERIES = [
     ("Q3 events breakdown", "SELECT event, count() AS c FROM events GROUP BY event ORDER BY c DESC"),
     ("Q4 events + uniq", "SELECT event, count() AS c, uniq(person_id) AS u FROM events GROUP BY event ORDER BY c DESC"),
     ("Q5 count signup", "SELECT count() FROM events WHERE event = 'signup'"),
-    ("Q6 count upgrade", "SELECT count() FROM events WHERE event = 'upgrade'"),
-    ("Q7 by plan", "SELECT properties.plan, count() AS c FROM events GROUP BY properties.plan ORDER BY c DESC"),
-    ("Q8 by country", "SELECT properties.country, count() AS c FROM events GROUP BY properties.country ORDER BY c DESC"),
-    ("Q9 by browser", "SELECT properties.$browser, count() AS c FROM events GROUP BY properties.$browser ORDER BY c DESC"),
-    ("Q10 top 5 events", "SELECT event, count() AS c FROM events GROUP BY event ORDER BY c DESC LIMIT 5"),
+    ("Q6 countIf upgrade", "SELECT countIf(event = 'upgrade') FROM events"),
+    ("Q7 where plan=pro", "SELECT count() FROM events WHERE properties.plan = 'pro'"),
+    ("Q8 by plan", "SELECT properties.plan, count() AS c FROM events GROUP BY properties.plan ORDER BY c DESC"),
+    ("Q9 by country", "SELECT properties.country, count() AS c FROM events GROUP BY properties.country ORDER BY c DESC"),
+    ("Q10 by browser", "SELECT properties.$browser, count() AS c FROM events GROUP BY properties.$browser ORDER BY c DESC"),
 ]
 
 
@@ -40,18 +40,7 @@ def main():
         ).strip()
         ingest_report = json.loads(out)
 
-        # Start server on populated data dir so queries hit warm ProjectStore (no startup cost per query)
         import urllib.request
-        port = 18952
-        host = f"http://127.0.0.1:{port}"
-        proc = subprocess.Popen(
-            [BIN, "serve", "--host", "127.0.0.1", "--port", str(port), "--data", td],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        # Register 'bench' project in auth.json before starting if needed
-        proc.kill()
-        proc.wait()
         with open(os.path.join(td, "auth.json"), "w") as f:
             json.dump({
                 "projects": [
@@ -60,6 +49,8 @@ def main():
                 "api_keys": [],
             }, f)
 
+        port = 18952
+        host = f"http://127.0.0.1:{port}"
         proc = subprocess.Popen(
             [BIN, "serve", "--host", "127.0.0.1", "--port", str(port), "--data", td],
             stdout=subprocess.PIPE,

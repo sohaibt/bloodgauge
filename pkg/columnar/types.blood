@@ -59,9 +59,10 @@ pub struct PartMeta {
     pub uuid_bloom: Vec<u8>
 }
 
-/// Bloom filter size in bytes per partition (96 KB = 786,432 bits, k=7 -> ~0.2% FP at 60k rows).
-pub const BLOOM_BYTES: u64 = 98_304u64
-pub const BLOOM_BITS: u64 = 786_432u64
+/// Bloom filter size in bytes per partition (256 KB = 2,097,152 bits, k=12 -> ~3.6e-7 FP at 60k rows).
+pub const BLOOM_BYTES: u64 = 262_144u64
+pub const BLOOM_BITS: u64 = 2_097_152u64
+pub const BLOOM_MASK: u64 = 2_097_151u64
 
 pub fn bloom_new() -> Vec<u8> {
     Vec.filled<u8>(BLOOM_BYTES, 0u8)
@@ -73,8 +74,8 @@ pub fn bloom_insert(mut b: Vec<u8>, key: str) {
     let h1 = std.hash.xxh64(std.bytes.of_str(key).view_of(), 0xB100D6A06E000011u64)
     let h2 = std.hash.mix64(h1) | 1u64
     let h = h1
-    for _k in 0..7 {
-        let bit = h % BLOOM_BITS
+    for _k in 0..12 {
+        let bit = h & BLOOM_MASK
         let idx = bit >> 3u64
         let mask = (1u8 << (bit & 7u64).to_u8())
         b[idx] = b[idx] | mask
@@ -88,8 +89,8 @@ pub fn bloom_might_contain(b: [u8], key: str) -> bool {
     let h1 = std.hash.xxh64(std.bytes.of_str(key).view_of(), 0xB100D6A06E000011u64)
     let h2 = std.hash.mix64(h1) | 1u64
     let h = h1
-    for _k in 0..7 {
-        let bit = h % BLOOM_BITS
+    for _k in 0..12 {
+        let bit = h & BLOOM_MASK
         let idx = bit >> 3u64
         let mask = (1u8 << (bit & 7u64).to_u8())
         if (b[idx] & mask) == 0u8 {

@@ -163,6 +163,10 @@ def main():
             assert st == 400, f"expected 400 on unterminated string, got {st} {bad2}"
             r = hogql("SELECT event FROM events ORDER BY event ASC LIMIT 2 OFFSET 1")
             assert r["row_count"] == 2, r
+            r_distinct = hogql("SELECT DISTINCT event FROM events")
+            assert r_distinct["row_count"] == 3, r_distinct
+            st_unk, _ = req("POST", "/api/projects/default/query/", {"query": {"kind": "HogQLQuery", "query": "SELECT count() FROM nonexistent_table"}})
+            assert st_unk == 400, f"expected 400 for unknown table, got {st_unk}"
             r = hogql("SELECT count() FROM persons")
             assert r["results"] == [[6]], r
 
@@ -254,10 +258,10 @@ def main():
             })
             assert st == 200 and fn_after["steps"][0]["count"] == 4, fn_after
 
-            # Verify ZERO residual bytes of victim's distinct_id or secret property on disk!
+            # Verify ZERO residual bytes of victim's distinct_id or secret property across ALL files (incl. wal.blood)!
             for root, _, files in os.walk(td):
                 for fname in files:
-                    if fname.endswith(".bgpart") or fname in ("people.blood", "people.props"):
+                    if fname.endswith(".bgpart") or fname in ("people.blood", "people.props", "people.merges", "wal.blood"):
                         fp = os.path.join(root, fname)
                         raw = open(fp, "rb").read()
                         assert b"gdpr_victim_999111" not in raw, f"GDPR leak in {fp}: distinct_id still on disk!"

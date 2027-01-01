@@ -1,10 +1,12 @@
 namespace bloodgauge.columnar
 
-/// Zero-rewrite Union-Find person directory with SipHash protection and GDPR tombstones.
+/// Zero-rewrite Union-Find person directory with SipHash protection, lazy maps
+/// (bounded RAM at 400k+ unmerged users), `has_merges` tracking, and GDPR tombstones.
 pub struct PeopleStore {
     pub dir: str
     pub sip_key: std.crypto.SipKey
     pub next_person_id: u64
+    pub has_merges: bool
     pub distinct_to_person: std.SecureMap<str, u64>
     pub person_distinct_ids: Map<u64, Vec<str>>
     pub parent: Map<u64, u64>
@@ -19,6 +21,7 @@ pub fn PeopleStore.new(dir: str, sip_key: std.crypto.SipKey) -> PeopleStore {
         dir: dir.clone(),
         sip_key: sip_key,
         next_person_id: 1u64,
+        has_merges: false,
         distinct_to_person: std.SecureMap.with_key<str, u64>(sip_key),
         person_distinct_ids: Map.new<u64, Vec<str>>(),
         parent: Map.new<u64, u64>(),
@@ -65,8 +68,9 @@ pub fn merge_person_props_json(base_json: str, overlay_json: str, overwrite: boo
     out.to_str() catch { std.Malformed { .. } => "{}" }
 }
 
-/// Union-Find root lookup with iterative path compression.
+/// Union-Find root lookup with iterative path compression (O(1) when !has_merges).
 pub fn PeopleStore.find_canonical(mut p: PeopleStore, person_id: u64) -> u64 {
+    if !p.has_merges { return person_id }
     let cur = person_id
     let steps = 0u64
     while steps < 64u64 {
@@ -94,8 +98,9 @@ pub fn PeopleStore.find_canonical(mut p: PeopleStore, person_id: u64) -> u64 {
     root
 }
 
-/// Read-only canonical lookup (safe without mutating path).
+/// Read-only canonical lookup (O(1) when !has_merges).
 pub fn PeopleStore.canonical_readonly(p: PeopleStore, person_id: u64) -> u64 {
+    if !p.has_merges { return person_id }
     let cur = person_id
     let steps = 0u64
     while steps < 64u64 {
@@ -112,12 +117,15 @@ pub fn PeopleStore.canonical_readonly(p: PeopleStore, person_id: u64) -> u64 {
 
 /// Returns true if the person (or its canonical merged root) has a GDPR tombstone.
 pub fn PeopleStore.is_tombstoned(p: PeopleStore, person_id: u64) -> bool {
+    if p.tombstoned.is_empty() { return false }
     if p.tombstoned.contains(person_id) { return true }
+    if !p.has_merges { return false }
     let root = p.canonical_readonly(person_id)
     p.tombstoned.contains(root)
 }
 
 /// Resolve a distinct_id to its canonical person_id, creating a new person record if unseen.
+/// Lazy allocation: does NOT populate `parent[pid] = pid` or `props[pid] = "{}"` for unmerged/propless users.
 pub fn PeopleStore.resolve_or_create(mut p: PeopleStore, distinct_id: str, ts_ms: i64) -> (u64, bool) {
     if p.distinct_to_person.get_cloned_str(distinct_id) is .Some(pid) {
         let canon = p.find_canonical(pid)
@@ -131,16 +139,13 @@ pub fn PeopleStore.resolve_or_create(mut p: PeopleStore, distinct_id: str, ts_ms
     p.next_person_id += 1u64
     let did = distinct_id.clone()
     p.distinct_to_person.insert(did.clone(), pid)
-    p.parent.insert(pid, pid)
     p.first_seen.insert(pid, ts_ms)
     p.last_seen.insert(pid, ts_ms)
-    p.props.insert(pid, "{}")
     p.person_distinct_ids.insert(pid, [did])
     (pid, true)
 }
 
-/// Authoritatively bind a WAL event's person_id -> distinct_id during crash replay
-/// so people IDs can never diverge from WAL even if people.blood lagged before SIGKILL.
+/// Authoritatively bind a WAL event's person_id -> distinct_id during crash replay.
 pub fn PeopleStore.bind_wal_person(mut p: PeopleStore, person_id: u64, distinct_id: str, ts_ms: i64) -> u64 {
     if person_id == 0u64 {
         let (pid, _) = p.resolve_or_create(distinct_id, ts_ms)
@@ -148,9 +153,6 @@ pub fn PeopleStore.bind_wal_person(mut p: PeopleStore, person_id: u64, distinct_
     }
     let did = distinct_id.clone()
     p.distinct_to_person.insert(did.clone(), person_id)
-    if p.parent.lookup(person_id).is_none() {
-        p.parent.insert(person_id, person_id)
-    }
     if person_id >= p.next_person_id {
         p.next_person_id = person_id + 1u64
     }
@@ -164,9 +166,6 @@ pub fn PeopleStore.bind_wal_person(mut p: PeopleStore, person_id: u64, distinct_
         dids.push(did)
     }
     p.person_distinct_ids.insert(canon, dids)
-    if p.props.lookup(canon).is_none() {
-        p.props.insert(canon, "{}")
-    }
     canon
 }
 
@@ -177,6 +176,7 @@ pub fn PeopleStore.merge_ids(mut p: PeopleStore, anon_pid: u64, target_pid: u64)
     if r_anon == r_target {
         return (r_anon, r_target, false)
     }
+    p.has_merges = true
     p.parent.insert(r_anon, r_target)
     if p.tombstoned.contains(r_anon) || p.tombstoned.contains(r_target) {
         let _ = p.tombstoned.insert(r_anon)
@@ -231,9 +231,6 @@ pub fn PeopleStore.load(dir: str, sip_key: std.crypto.SipKey) -> PeopleStore nee
             let res = try read_lp_str(s, pos + 16u64)
             let .Ok((did, next_pos)) = res else { break }
             p.distinct_to_person.insert(did.clone(), pid)
-            if p.parent.lookup(pid).is_none() {
-                p.parent.insert(pid, pid)
-            }
             if pid >= p.next_person_id {
                 p.next_person_id = pid + 1u64
             }

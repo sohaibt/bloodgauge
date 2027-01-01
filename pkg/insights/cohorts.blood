@@ -138,9 +138,10 @@ pub fn resolve_cohort_bitmap(store: bloodgauge.columnar.ProjectStore, c: Cohort,
 pub fn list_event_definitions(store: bloodgauge.columnar.ProjectStore) -> Vec<EventDef> needs { std.sys.Fs } {
     let counts = std.SecureMap.with_key<str, u64>(store.sip_key)
     let last_seen = std.SecureMap.with_key<str, i64>(store.sip_key)
+    let has_tombs = !store.people.tombstoned.is_empty()
     for i in 0..store.mem_rows.len() {
         let r = store.mem_rows[i]
-        if store.people.is_tombstoned(r.person_id) { continue }
+        if has_tombs && store.people.is_tombstoned(r.person_id) { continue }
         counts.insert(r.event_name.clone(), (counts.get_cloned_str(r.event_name) ?? 0u64) + 1u64)
         let prev_ls = last_seen.get_cloned_str(r.event_name) ?? 0i64
         if r.ts_ms > prev_ls { last_seen.insert(r.event_name.clone(), r.ts_ms) }
@@ -148,11 +149,24 @@ pub fn list_event_definitions(store: bloodgauge.columnar.ProjectStore) -> Vec<Ev
     for pi in 0..store.parts.len() {
         let pm = store.parts[pi]
         let hdr = match (try bloodgauge.columnar.read_part_header(pm.path)) { .Ok(h) => h, .Err(_) => continue }
-        if (try bloodgauge.columnar.read_part_summary_at(pm.path, hdr, store.sip_key)) is .Ok(sum) {
-            let _ = sum.event_counts.for_each { ev, cnt =>
-                counts.insert(ev.clone(), (counts.get_cloned_str(ev) ?? 0u64) + cnt)
+        if !has_tombs {
+            if (try bloodgauge.columnar.read_part_summary_at(pm.path, hdr, store.sip_key)) is .Ok(sum) {
+                let _ = sum.event_counts.for_each { ev, cnt =>
+                    counts.insert(ev.clone(), (counts.get_cloned_str(ev) ?? 0u64) + cnt)
+                    let prev_ls = last_seen.get_cloned_str(ev) ?? 0i64
+                    if pm.max_ts_ms > prev_ls { last_seen.insert(ev.clone(), pm.max_ts_ms) }
+                }
+            }
+        } else {
+            let pid_col = bloodgauge.columnar.read_part_person_col(pm.path, hdr) catch { _ => continue }
+            let ev_col = bloodgauge.columnar.read_part_event_col(pm.path, hdr) catch { _ => continue }
+            let ts_col = bloodgauge.columnar.read_part_ts_col(pm.path, hdr) catch { _ => continue }
+            for r_idx in 0..hdr.row_count {
+                if store.people.is_tombstoned(pid_col[r_idx]) { continue }
+                let ev = ev_col.get(r_idx)
+                counts.insert(ev.clone(), (counts.get_cloned_str(ev) ?? 0u64) + 1u64)
                 let prev_ls = last_seen.get_cloned_str(ev) ?? 0i64
-                if pm.max_ts_ms > prev_ls { last_seen.insert(ev.clone(), pm.max_ts_ms) }
+                if ts_col[r_idx] > prev_ls { last_seen.insert(ev, ts_col[r_idx]) }
             }
         }
     }

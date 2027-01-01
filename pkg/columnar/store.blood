@@ -355,9 +355,39 @@ pub fn ProjectStore.tombstone_person(mut s: ProjectStore, person_id: u64, now_ms
     canon
 }
 
+/// Helper: atomically write bytes to `<path>.tmp`, fsync, and rename into `<path>`.
+priv fn write_synced_atomic(path: str, data: [u8]) needs { std.sys.Fs } fails { ColError } {
+    let tmp = "${path}.tmp"
+    let fd = std.sys.Fs.open(tmp, std.sys.OpenHow.ReadWriteCreateTrunc) catch {
+        _ => fail ColError.Io { msg: "failed to create temp file for compaction" }
+    }
+    let wr = try {
+        if data.len > 0u64 {
+            std.sys.Fs.write_all(fd, data) catch {
+                _ => fail ColError.Io { msg: "failed to write temp file for compaction" }
+            }
+        }
+        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered) catch {
+            _ => fail ColError.Io { msg: "failed to fsync temp file for compaction" }
+        }
+        ()
+    }
+    let _ = try std.sys.Fs.close(move fd)
+    match wr {
+        .Ok(_) => {},
+        .Err(e) => {
+            let _ = try std.sys.Fs.remove(tmp)
+            fail e
+        },
+    }
+    std.sys.Fs.rename(tmp, path) catch {
+        _ => fail ColError.Io { msg: "failed to rename compacted file" }
+    }
+}
+
 /// Physical GDPR compaction: scrubs tombstoned persons from active memtable,
-/// rewrites affected .bgpart files atomically (removing the tombstoned person's
-/// events, distinct_ids, and props from disk), and rewrites people.blood/people.props.
+/// ALWAYS flushes clean memtable + truncates WAL so zero residual WAL bytes remain,
+/// rewrites affected .bgpart files atomically, and atomically fsyncs+rewrites people.* files.
 pub fn ProjectStore.compact_tombstones(mut s: ProjectStore, now_ms: i64) -> CompactResult needs { std.sys.Fs } fails { ColError } {
     let mem_scrubbed = 0u64
     let clean_mem = Vec.with_capacity<MemRow>(s.mem_rows.len())
@@ -370,12 +400,11 @@ pub fn ProjectStore.compact_tombstones(mut s: ProjectStore, now_ms: i64) -> Comp
         }
     }
     s.mem_rows = clean_mem
-    if mem_scrubbed > 0u64 {
-        if !s.mem_rows.is_empty() {
-            let _ = s.flush_partition(now_ms)?
-        } else {
-            s.wal.truncate_clean(now_ms)?
-        }
+    // Always flush clean memtable and truncate WAL so zero residual WAL records survive compaction
+    if !s.mem_rows.is_empty() {
+        let _ = s.flush_partition(now_ms)?
+    } else {
+        s.wal.truncate_clean(now_ms)?
     }
 
     let parts_scanned = s.parts.len()
@@ -433,7 +462,7 @@ pub fn ProjectStore.compact_tombstones(mut s: ProjectStore, now_ms: i64) -> Comp
     }
     s.parts = next_parts
 
-    // Scrub tombstoned distinct_ids and properties from people.blood and people.props on disk
+    // Scrub tombstoned entries from people.blood, people.props, and people.merges with fsync
     let proj_dir = std.path.join(std.path.join(s.root_dir, "projects"), s.project_id)
     let p_buf = std.bytes.Bytes.new()
     let _ = s.people.distinct_to_person.for_each { did, pid =>
@@ -444,10 +473,7 @@ pub fn ProjectStore.compact_tombstones(mut s: ProjectStore, now_ms: i64) -> Comp
             push_lp_str(mut p_buf, did)
         }
     }
-    let p_tmp = std.path.join(proj_dir, "people.blood.tmp")
-    let p_final = std.path.join(proj_dir, "people.blood")
-    let _ = try std.sys.Fs.write(p_tmp, std.bytes.Bytes.into_vec(move p_buf))
-    let _ = try std.sys.Fs.rename(p_tmp, p_final)
+    write_synced_atomic(std.path.join(proj_dir, "people.blood"), p_buf.view_of())?
 
     let pr_buf = std.bytes.Bytes.new()
     let _ = s.people.props.for_each { pid, pj =>
@@ -456,30 +482,40 @@ pub fn ProjectStore.compact_tombstones(mut s: ProjectStore, now_ms: i64) -> Comp
             push_lp_str(mut pr_buf, pj)
         }
     }
-    let pr_tmp = std.path.join(proj_dir, "people.props.tmp")
-    let pr_final = std.path.join(proj_dir, "people.props")
-    let _ = try std.sys.Fs.write(pr_tmp, std.bytes.Bytes.into_vec(move pr_buf))
-    let _ = try std.sys.Fs.rename(pr_tmp, pr_final)
+    write_synced_atomic(std.path.join(proj_dir, "people.props"), pr_buf.view_of())?
 
-    // Remove tombstoned entries from in-memory maps as well
+    let m_buf = std.bytes.Bytes.new()
+    let _ = s.people.parent.for_each { anon_pid, target_pid =>
+        if !s.people.is_tombstoned(anon_pid) && !s.people.is_tombstoned(target_pid) && anon_pid != target_pid {
+            m_buf.push_u64_le(anon_pid)
+            m_buf.push_u64_le(target_pid)
+        }
+    }
+    write_synced_atomic(std.path.join(proj_dir, "people.merges"), m_buf.view_of())?
+
+    // Clear tombstoned entries from all in-memory maps
     let dead_dids = Vec.new<str>()
     let _ = s.people.distinct_to_person.for_each { did, pid =>
-        if s.people.is_tombstoned(pid) {
-            dead_dids.push(did.clone())
-        }
+        if s.people.is_tombstoned(pid) { dead_dids.push(did.clone()) }
     }
-    for d in dead_dids {
-        let _ = s.people.distinct_to_person.remove(d)
-    }
+    for d in dead_dids { let _ = s.people.distinct_to_person.remove(d) }
+
     let dead_pids = Vec.new<u64>()
-    let _ = s.people.props.for_each { pid, _pj =>
-        if s.people.is_tombstoned(pid) {
-            dead_pids.push(pid)
-        }
+    let _ = s.people.person_distinct_ids.for_each { pid, _dids =>
+        if s.people.is_tombstoned(pid) { dead_pids.push(pid) }
     }
     for dp in dead_pids {
+        let _ = s.people.person_distinct_ids.remove(dp)
+        let _ = s.people.first_seen.remove(dp)
+        let _ = s.people.last_seen.remove(dp)
         let _ = s.people.props.remove(dp)
+        let _ = s.people.parent.remove(dp)
     }
+    let dead_prop_pids = Vec.new<u64>()
+    let _ = s.people.props.for_each { pid, _pj =>
+        if s.people.is_tombstoned(pid) { dead_prop_pids.push(pid) }
+    }
+    for dp in dead_prop_pids { let _ = s.people.props.remove(dp) }
 
     CompactResult {
         parts_scanned: parts_scanned,

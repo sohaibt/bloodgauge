@@ -35,21 +35,46 @@ pub fn format_query_json(r: QueryResult) -> str {
     out.to_str() catch { _ => "{\"columns\":[],\"results\":[]}" }
 }
 
-/// Format QueryResult as CSV.
+/// RFC-4180 CSV field escaping.
+priv fn csv_escape(field: str) -> str {
+    let needs_q = field.contains(",") || field.contains("\"") || field.contains("\n") || field.contains("\r")
+    if !needs_q { return field.clone() }
+    let escaped = field.replace("\"", "\"\"")
+    "\"${escaped}\""
+}
+
+/// Format QueryResult as RFC-4180 CSV.
 pub fn format_query_csv(r: QueryResult) -> str {
     let out = std.bytes.Bytes.new()
     for j in 0..r.columns.len() {
         if j > 0u64 { out.push_byte(44u8) }
-        out.push_str(r.columns[j])
+        out.push_str(csv_escape(r.columns[j]))
     }
     out.push_byte(10u8)
     for i in 0..r.results_json.len() {
         let row = r.results_json[i]
         for j in 0..row.len() {
             if j > 0u64 { out.push_byte(44u8) }
-            out.push_str(row[j])
+            out.push_str(csv_escape(row[j]))
         }
         out.push_byte(10u8)
+    }
+    out.to_str() catch { _ => "" }
+}
+
+/// Format QueryResult as NDJSON (one JSON object per row).
+pub fn format_query_ndjson(r: QueryResult) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..r.results_json.len() {
+        out.push_byte(123u8)
+        let row = r.results_json[i]
+        for j in 0..r.columns.len() {
+            if j > 0u64 { out.push_byte(44u8) }
+            std.json.push_str_with(mut out, r.columns[j], std.json.PutStrOptions {})
+            out.push_byte(58u8)
+            out.push_str(if j < row.len() { row[j] } else { "null" })
+        }
+        out.push_str("}\n")
     }
     out.to_str() catch { _ => "" }
 }
@@ -506,6 +531,10 @@ priv fn try_summary_fast_path(
     let ev_bms = std.SecureMap.with_key<str, bitmap.Roaring>(store.sip_key)
     let need_bm = false
     for k in item_kinds { if k == "uniq" { need_bm = true } }
+    // When person merges exist, raw summary bitmaps over-count unique canonical persons
+    if need_bm && store.people.has_merges {
+        return .None
+    }
     let has_ev_filter = !filter_ev.is_empty()
 
     for pi in 0..store.parts.len() {
@@ -644,19 +673,127 @@ priv fn try_summary_fast_path(
 }
 
 /// Vectorized dictionary-code fast path for:
-/// SELECT properties.<key>, count() [AS c] FROM events GROUP BY properties.<key> [ORDER BY ...] [LIMIT N]
-/// Reads ONLY the single individually zstd-compressed property column and counts straight
-/// into a compact Vec<u64> indexed by dictionary code (zero per-row string or hash ops!).
+/// 1) SELECT count() FROM events WHERE properties.<key> = 'val'
+/// 2) SELECT properties.<key>, count() [AS c] FROM events GROUP BY properties.<key> [ORDER BY ...] [LIMIT N]
+/// 3) SELECT countIf(event = 'X') FROM events
 priv fn try_prop_group_fast_path(
     store: bloodgauge.columnar.ProjectStore,
     pq: ParsedQuery,
     t0: u64,
 ) -> Option<QueryResult> needs { std.sys.Fs, std.sys.Clock } {
     let st = pq.root
-    if st.from_table != "events" || st.where_expr.is_some() || st.having_expr.is_some() || st.distinct {
+    if st.from_table != "events" || st.having_expr.is_some() || st.distinct {
         return .None
     }
-    if !store.people.tombstoned.is_empty() || st.group_by.len() != 1u64 || st.items.len() != 2u64 {
+    if !store.people.tombstoned.is_empty() {
+        return .None
+    }
+
+    // Pattern A: SELECT count() FROM events WHERE properties.<key> = 'val'
+    if st.group_by.is_empty() && st.items.len() == 1u64 && st.where_expr is .Some(we) {
+        let is_cnt = match pq.exprs[st.items[0].expr] {
+            Expr.Call { name, distinct: _, args } => name == "count" && (args.is_empty() || match pq.exprs[args[0]] { Expr.Star => true, _ => false }),
+            _ => false,
+        }
+        if is_cnt {
+            match pq.exprs[we] {
+                Expr.Binary { op, left, right } => {
+                    if op == "=" {
+                        match (pq.exprs[left], pq.exprs[right]) {
+                            (Expr.Prop { is_person, key }, Expr.Str { val }) => {
+                                if !is_person {
+                                    let matched = 0u64
+                                    for pi in 0..store.parts.len() {
+                                        let pm = store.parts[pi]
+                                        let hdr = match (try bloodgauge.columnar.read_part_header(pm.path)) { .Ok(h) => h, .Err(_) => return .None }
+                                        let pcol_opt = bloodgauge.columnar.read_part_prop_column_at(pm.path, hdr, key) catch { _ => return .None }
+                                        if pcol_opt is .Some(pcol) {
+                                            let target_code: Option<u32> = .None
+                                            for si in 0..pcol.strings.len() {
+                                                let sv = pcol.strings[si]
+                                                if !sv.is_empty() && bloodgauge.columnar.unquote_prop_value(sv) == val {
+                                                    target_code = .Some(si.to_u32())
+                                                    break
+                                                }
+                                            }
+                                            if target_code is .Some(tc) {
+                                                let cv = pcol.codes.view_of()
+                                                for ri in 0..cv.len {
+                                                    if cv[ri] == tc { matched += 1u64 }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    for i in 0..store.mem_rows.len() {
+                                        let m = bloodgauge.columnar.parse_top_level_props(store.mem_rows[i].props_json, store.sip_key)
+                                        if m.get_cloned_str(key) is .Some(rv) {
+                                            if bloodgauge.columnar.unquote_prop_value(rv) == val { matched += 1u64 }
+                                        }
+                                    }
+                                    let q_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+                                    return .Some(QueryResult {
+                                        columns: [expr_label(pq, st.items[0])],
+                                        results_json: [["${matched}"]],
+                                        row_count: 1u64,
+                                        query_ms: q_ms,
+                                        fast_path: "dict_where",
+                                    })
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    // Pattern B: SELECT countIf(event = 'X') FROM events
+    if st.group_by.is_empty() && st.items.len() == 1u64 && st.where_expr.is_none() {
+        match pq.exprs[st.items[0].expr] {
+            Expr.Call { name, distinct: _, args } => {
+                if name == "countif" && args.len() == 1u64 {
+                    match pq.exprs[args[0]] {
+                        Expr.Binary { op, left, right } => {
+                            if op == "=" {
+                                match (pq.exprs[left], pq.exprs[right]) {
+                                    (Expr.Ident { name: col_n }, Expr.Str { val: ev_val }) => {
+                                        if col_n.lower() == "event" || col_n.lower() == "event_name" {
+                                            let matched = 0u64
+                                            for pi in 0..store.parts.len() {
+                                                let pm = store.parts[pi]
+                                                let hdr = match (try bloodgauge.columnar.read_part_header(pm.path)) { .Ok(h) => h, .Err(_) => return .None }
+                                                let sum = match (try bloodgauge.columnar.read_part_summary_at(pm.path, hdr, store.sip_key)) { .Ok(sm) => sm, .Err(_) => return .None }
+                                                matched += sum.event_counts.get_cloned_str(ev_val) ?? 0u64
+                                            }
+                                            for i in 0..store.mem_rows.len() {
+                                                if store.mem_rows[i].event_name == ev_val { matched += 1u64 }
+                                            }
+                                            let q_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+                                            return .Some(QueryResult {
+                                                columns: [expr_label(pq, st.items[0])],
+                                                results_json: [["${matched}"]],
+                                                row_count: 1u64,
+                                                query_ms: q_ms,
+                                                fast_path: "summary_bitmap",
+                                            })
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    // Pattern C: SELECT properties.<key>, count() [AS c] FROM events GROUP BY properties.<key>
+    if st.where_expr.is_some() || st.group_by.len() != 1u64 || st.items.len() != 2u64 {
         return .None
     }
     let prop_key = match pq.exprs[st.group_by[0]] {
@@ -845,16 +982,36 @@ pub fn run_hogql(
         return fast_p
     }
 
-    // Load cohort bitmaps for IN COHORT expressions
+    // Collect ONLY cohorts referenced by IN COHORT expressions in the AST
+    let cohort_refs = Vec.new<str>()
+    for ei in 0..pq.exprs.len() {
+        match pq.exprs[ei] {
+            Expr.InCohort { expr: _, negated: _, cohort_ref } => {
+                let cr = cohort_ref.lower()
+                if !cohort_refs.contains(cr) { cohort_refs.push(cr) }
+            },
+            _ => {},
+        }
+    }
     let cohort_map = std.SecureMap.with_key<str, bitmap.Roaring>(store.sip_key)
-    let cohorts = bloodgauge.insights.load_cohorts(store)
-    for c in cohorts {
-        let bm = bloodgauge.insights.resolve_cohort_bitmap(store, c, now_ms)
-        cohort_map.insert(c.id.lower(), bm.clone())
-        cohort_map.insert(c.name.lower(), move bm)
+    if !cohort_refs.is_empty() {
+        let cohorts = bloodgauge.insights.load_cohorts(store)
+        for c in cohorts {
+            let cid = c.id.lower()
+            let cname = c.name.lower()
+            if cohort_refs.contains(cid) || cohort_refs.contains(cname) {
+                let bm = bloodgauge.insights.resolve_cohort_bitmap(store, c, now_ms)
+                cohort_map.insert(cid, bm.clone())
+                cohort_map.insert(cname, move bm)
+            }
+        }
     }
 
     let st = pq.root
+    // Reject unknown table names explicitly with 400 Semantic error
+    if st.from_table != "events" && st.from_table != "persons" && st.from_table != "sessions" {
+        fail SqlError.Semantic { msg: "unknown table: ${st.from_table}" }
+    }
     let props_needed = Vec.new<str>()
     for it in st.items { collect_props_needed(pq, it.expr, mut props_needed) }
     if st.where_expr is .Some(we) { collect_props_needed(pq, we, mut props_needed) }
@@ -866,6 +1023,7 @@ pub fn run_hogql(
             if expr_contains_agg(pq, it.expr) { is_agg = true; break }
         }
     }
+    let early_limit = !is_agg && st.order_by.is_empty() && !st.distinct
 
     let cols = Vec.new<str>()
     for it in st.items { cols.push(expr_label(pq, it)) }
@@ -927,7 +1085,7 @@ pub fn run_hogql(
     } else {
         // Scan memtable
         for i in 0..store.mem_rows.len() {
-            if !is_agg && raw_rows.len() >= lim + st.offset { break }
+            if early_limit && raw_rows.len() >= lim + st.offset { break }
             let r = store.mem_rows[i]
             if !pushdown_event.is_empty() && r.event_name != pushdown_event { continue }
             let canon = store.people.canonical_readonly(r.person_id)
@@ -947,13 +1105,13 @@ pub fn run_hogql(
                     person_props_map: .None,
                     row_props: [],
                 },
-                pq, st, params, cohort_map, now_ms, store.sip_key, is_agg, lim, agg_count,
+                pq, st, params, cohort_map, now_ms, store.sip_key, is_agg, if early_limit { lim } else { MAX_GROUPS }, agg_count,
                 mut raw_rows, mut groups_idx, mut group_keys_vals, mut group_aggs,
             )
         }
         // Scan immutable v3 partitions reading ONLY needed property columns!
         for pi in 0..store.parts.len() {
-            if !is_agg && raw_rows.len() >= lim + st.offset { break }
+            if early_limit && raw_rows.len() >= lim + st.offset { break }
             let pm = store.parts[pi]
             let hdr = match (try bloodgauge.columnar.read_part_header(pm.path)) { .Ok(h) => h, .Err(_) => continue }
             let ev_col = bloodgauge.columnar.read_part_event_col(pm.path, hdr) catch { _ => continue }
@@ -971,7 +1129,7 @@ pub fn run_hogql(
                 prop_cols.push(move pc)
             }
             for r_idx in 0..hdr.row_count {
-                if !is_agg && raw_rows.len() >= lim + st.offset { break }
+                if early_limit && raw_rows.len() >= lim + st.offset { break }
                 if push_code is .Some(pc) && ev_col.codes[r_idx] != pc { continue }
                 let canon = store.people.canonical_readonly(pid_col[r_idx])
                 if has_tombs && store.people.is_tombstoned(canon) { continue }
@@ -998,7 +1156,7 @@ pub fn run_hogql(
                         person_props_map: .None,
                         row_props: rp,
                     },
-                    pq, st, params, cohort_map, now_ms, store.sip_key, is_agg, lim, agg_count,
+                    pq, st, params, cohort_map, now_ms, store.sip_key, is_agg, if early_limit { lim } else { MAX_GROUPS }, agg_count,
                     mut raw_rows, mut groups_idx, mut group_keys_vals, mut group_aggs,
                 )
             }
@@ -1034,6 +1192,24 @@ pub fn run_hogql(
         out
     } else {
         raw_rows
+    }
+
+    if st.distinct {
+        let seen_d = std.SecureMap.with_key<str, u8>(store.sip_key)
+        let dedup_rows = Vec.new<Vec<Val>>()
+        for rv in final_rows {
+            let kb = std.bytes.Bytes.new()
+            for v in rv {
+                kb.push_str(v.to_json())
+                kb.push_byte(31u8)
+            }
+            let ks = kb.to_str() catch { _ => "" }
+            if !seen_d.contains_str(ks) {
+                seen_d.insert(ks, 1u8)
+                dedup_rows.push(rv.clone())
+            }
+        }
+        final_rows = dedup_rows
     }
 
     if st.order_by.len() == 1u64 {

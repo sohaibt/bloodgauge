@@ -57,6 +57,7 @@ pub fn run_trends(store: bloodgauge.columnar.ProjectStore, req: TrendsRequest, n
         prev_bms.push(bitmap.Roaring.new())
     }
     let bd_map = std.SecureMap.with_key<str, Vec<u64>>(store.sip_key)
+    let bd_bm_map = std.SecureMap.with_key<str, Vec<bitmap.Roaring>>(store.sip_key)
 
     // Helper: process one row
     let filter_ev = !req.event_name.is_empty() && req.event_name != "*"
@@ -80,9 +81,22 @@ pub fn run_trends(store: bloodgauge.columnar.ProjectStore, req: TrendsRequest, n
                     .Some(rv) => bloodgauge.columnar.unquote_prop_value(rv),
                     .None => "(none)",
                 }
-                if !bd_map.contains_str(bv) { bd_map.insert(bv.clone(), Vec.filled<u64>(n_buckets, 0u64)) }
-                if bd_map.index_of_str_opt(bv) is .Some(idx) {
-                    bd_map.with_value_mut(idx) { arr => arr[bi] += 1u64 }
+                if !bd_map.contains_str(bv) {
+                    bd_map.insert(bv.clone(), Vec.filled<u64>(n_buckets, 0u64))
+                    if want_unique {
+                        let bvs = Vec.with_capacity<bitmap.Roaring>(n_buckets)
+                        for _nb in 0..n_buckets { bvs.push(bitmap.Roaring.new()) }
+                        bd_bm_map.insert(bv.clone(), move bvs)
+                    }
+                }
+                if want_unique {
+                    if bd_bm_map.index_of_str_opt(bv) is .Some(bidx) {
+                        bd_bm_map.with_value_mut(bidx) { barr => let _ = barr[bi].insert(canon.to_u32()) }
+                    }
+                } else {
+                    if bd_map.index_of_str_opt(bv) is .Some(idx) {
+                        bd_map.with_value_mut(idx) { arr => arr[bi] += 1u64 }
+                    }
                 }
             }
         } else if compare {
@@ -145,9 +159,22 @@ pub fn run_trends(store: bloodgauge.columnar.ProjectStore, req: TrendsRequest, n
                         },
                         .None => "(none)",
                     }
-                    if !bd_map.contains_str(bv) { bd_map.insert(bv.clone(), Vec.filled<u64>(n_buckets, 0u64)) }
-                    if bd_map.index_of_str_opt(bv) is .Some(idx) {
-                        bd_map.with_value_mut(idx) { arr => arr[bi] += 1u64 }
+                    if !bd_map.contains_str(bv) {
+                        bd_map.insert(bv.clone(), Vec.filled<u64>(n_buckets, 0u64))
+                        if want_unique {
+                            let bvs = Vec.with_capacity<bitmap.Roaring>(n_buckets)
+                            for _nb in 0..n_buckets { bvs.push(bitmap.Roaring.new()) }
+                            bd_bm_map.insert(bv.clone(), move bvs)
+                        }
+                    }
+                    if want_unique {
+                        if bd_bm_map.index_of_str_opt(bv) is .Some(bidx) {
+                            bd_bm_map.with_value_mut(bidx) { barr => let _ = barr[bi].insert(canon.to_u32()) }
+                        }
+                    } else {
+                        if bd_map.index_of_str_opt(bv) is .Some(idx) {
+                            bd_map.with_value_mut(idx) { arr => arr[bi] += 1u64 }
+                        }
                     }
                 }
             } else if compare {
@@ -177,10 +204,23 @@ pub fn run_trends(store: bloodgauge.columnar.ProjectStore, req: TrendsRequest, n
         0.0
     }
     let breakdowns = Vec.new<TrendsBreakdown>()
-    let _ = bd_map.for_each { k, arr =>
-        let bt = 0u64
-        for x in arr { bt += x }
-        breakdowns.push(TrendsBreakdown { value: k.clone(), total: bt, data: arr.clone() })
+    if want_unique {
+        let _ = bd_bm_map.for_each { k, barr =>
+            let data_v = Vec.with_capacity<u64>(n_buckets)
+            let bt = 0u64
+            for bi in 0..n_buckets {
+                let c = barr[bi].len()
+                data_v.push(c)
+                bt += c
+            }
+            breakdowns.push(TrendsBreakdown { value: k.clone(), total: bt, data: data_v })
+        }
+    } else {
+        let _ = bd_map.for_each { k, arr =>
+            let bt = 0u64
+            for x in arr { bt += x }
+            breakdowns.push(TrendsBreakdown { value: k.clone(), total: bt, data: arr.clone() })
+        }
     }
     breakdowns.sort_by { a, b =>
         if b.total > a.total { Ordering.Greater } else if b.total < a.total { Ordering.Less } else { Ordering.Equal }
