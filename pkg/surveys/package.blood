@@ -5,6 +5,7 @@ Package {
     test_caps: [.Fs, .Clock, .Random, .Env, .Stdio]
     deps: [
         Dep { name: "bloodgauge.columnar", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+        Dep { name: "bloodgauge.core", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
         Dep { name: "bloodgauge.flags", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
     ]
 }

@@ -65,7 +65,10 @@ pub fn is_valid_metric_type(t: str) -> bool {
 }
 
 pub fn parse_and_validate_experiment(raw_json: str, now_ms: i64, sip_key: std.crypto.SipKey) -> Experiment fails { ExpError } {
-    let m = bloodgauge.columnar.parse_top_level_props(raw_json, sip_key)
+    let m = bloodgauge.core.parse_json_object_raw(raw_json, sip_key) catch {
+        bloodgauge.core.GaugeError.BadInput { msg } => fail ExpError.BadInput { msg: msg },
+        _ => fail ExpError.BadInput { msg: "invalid experiment JSON" },
+    }
     let allowed: Vec<str> = [
         "id", "name", "feature_flag_key", "status", "metric_type",
         "exposure_event", "goal_event", "denom_event", "value_prop",
@@ -172,9 +175,15 @@ pub fn save_experiments(store: bloodgauge.columnar.ProjectStore, exps: Vec<Exper
     let path = std.path.join(store.root_dir, "experiments.json")
     let tmp = "${path}.tmp"
     let data = std.json.encode(exps)
-    let _ = std.sys.Fs.write(tmp, std.bytes.of_str(data)) catch {
+    let _ = std.sys.Fs.remove(tmp) catch { _ => () }
+    let fd = std.sys.Fs.open(tmp, std.sys.OpenHow.ReadWriteCreate) catch {
         e => fail ExpError.Io { msg: "${e}" }
     }
+    let _ = std.sys.Fs.write_at(fd, 0u64, std.bytes.of_str(data).view_of()) catch {
+        e => { let _ = try std.sys.Fs.close(move fd); fail ExpError.Io { msg: "${e}" } }
+    }
+    let _ = std.sys.Fs.sync(fd, std.os.SyncMode.Ordered) catch { _ => () }
+    let _ = try std.sys.Fs.close(move fd)
     let _ = std.sys.Fs.rename(tmp, path) catch {
         e => fail ExpError.Io { msg: "${e}" }
     }
@@ -213,6 +222,7 @@ pub fn apply_lifecycle(e: Experiment, action: str, variant_opt: str, now_ms: i64
 struct UserAcc {
     variant: str
     exposed: bool
+    exposure_ts_ms: i64
     goal_hits: f64
     denom_hits: f64
 }
@@ -248,37 +258,55 @@ priv fn acc_event(
     exp: Experiment,
     variant_prop_key: str,
     pid: u64,
+    ts_ms: i64,
     ev_name: str,
     props_json: str,
     sip_key: std.crypto.SipKey,
 ) {
+    if exp.started_at_ms is .Some(st_ms) && ts_ms < st_ms { return }
+    if exp.ended_at_ms is .Some(en_ms) && ts_ms > en_ms { return }
     let k = "${pid}"
     let prev = users.get_cloned_str(k)
     let acc = match prev {
         .Some(a) => a,
-        .None => UserAcc { variant: "", exposed: false, goal_hits: 0.0, denom_hits: 0.0 },
+        .None => UserAcc { variant: "", exposed: false, exposure_ts_ms: 0i64, goal_hits: 0.0, denom_hits: 0.0 },
     }
     if ev_name == exp.exposure_event {
-        let fv = extract_prop_str(props_json, variant_prop_key, sip_key)
-        if !fv.is_empty() && exp.variants.contains(fv) {
-            acc.variant = fv
-            acc.exposed = true
-        } else if exp.exposure_event != "$$feature_flag_called" {
-            let v2 = extract_prop_str(props_json, "variant", sip_key)
-            if !v2.is_empty() && exp.variants.contains(v2) {
-                acc.variant = v2
-                acc.exposed = true
+        let matched_v = ""
+        // 1. Standard PostHog $feature_flag + $feature_flag_response
+        let ff_name = extract_prop_str(props_json, "$$feature_flag", sip_key)
+        if ff_name == exp.feature_flag_key {
+            let ff_resp = extract_prop_str(props_json, "$$feature_flag_response", sip_key)
+            if !ff_resp.is_empty() && exp.variants.contains(ff_resp) {
+                matched_v = ff_resp
             }
         }
+        // 2. Fallback: $feature/<flag>
+        if matched_v.is_empty() {
+            let fv = extract_prop_str(props_json, variant_prop_key, sip_key)
+            if !fv.is_empty() && exp.variants.contains(fv) { matched_v = fv }
+        }
+        // 3. Fallback: variant
+        if matched_v.is_empty() {
+            let v2 = extract_prop_str(props_json, "variant", sip_key)
+            if !v2.is_empty() && exp.variants.contains(v2) { matched_v = v2 }
+        }
+        if !matched_v.is_empty() {
+            if !acc.exposed || ts_ms < acc.exposure_ts_ms {
+                acc.exposure_ts_ms = ts_ms
+            }
+            acc.variant = matched_v
+            acc.exposed = true
+        }
     }
-    if ev_name == exp.goal_event {
+    if ev_name == exp.goal_event && (!acc.exposed || ts_ms >= acc.exposure_ts_ms) {
         if exp.metric_type == "funnel" {
             acc.goal_hits = 1.0
         } else {
             acc.goal_hits += extract_prop_num(props_json, exp.value_prop, sip_key)
         }
     }
-    if exp.metric_type == "ratio" && ev_name == exp.denom_event {
+    if exp.metric_type == "ratio" && ev_name == exp.denom_event && (!acc.exposed || ts_ms >= acc.exposure_ts_ms) {
         acc.denom_hits += 1.0
     }
     users.insert(k, acc)
@@ -292,9 +320,8 @@ pub fn compute_results(store: bloodgauge.columnar.ProjectStore, exp: Experiment)
     let has_merges = store.people.has_merges
     let users = std.SecureMap.with_key<str, UserAcc>(sip)
     let v_prop_key = "$$feature/${exp.feature_flag_key}"
-    let alt_v_key = "variant"
 
-    // Scan partitions
+    // Scan partitions (unified helper)
     for p in store.parts {
         let evs = bloodgauge.columnar.read_part_all_mem_rows(p.path) catch { _ => continue }
         for e in evs {
@@ -303,47 +330,18 @@ pub fn compute_results(store: bloodgauge.columnar.ProjectStore, exp: Experiment)
             }
             let pid = if has_merges { store.people.canonical_readonly(e.person_id) } else { e.person_id }
             if has_tombs && store.people.is_tombstoned(pid) { continue }
-            // Check exposure with either $feature/<flag> or variant property
-            let k = "${pid}"
-            let acc = match users.get_cloned_str(k) {
-                .Some(a) => a,
-                .None => UserAcc { variant: "", exposed: false, goal_hits: 0.0, denom_hits: 0.0 },
-            }
-            if e.event_name == exp.exposure_event {
-                let fv = extract_prop_str(e.props_json, v_prop_key, sip)
-                if !fv.is_empty() && exp.variants.contains(fv) {
-                    acc.variant = fv
-                    acc.exposed = true
-                } else {
-                    let v2 = extract_prop_str(e.props_json, alt_v_key, sip)
-                    if !v2.is_empty() && exp.variants.contains(v2) {
-                        acc.variant = v2
-                        acc.exposed = true
-                    }
-                }
-            }
-            if e.event_name == exp.goal_event {
-                if exp.metric_type == "funnel" {
-                    acc.goal_hits = 1.0
-                } else {
-                    acc.goal_hits += extract_prop_num(e.props_json, exp.value_prop, sip)
-                }
-            }
-            if exp.metric_type == "ratio" && e.event_name == exp.denom_event {
-                acc.denom_hits += 1.0
-            }
-            users.insert(k, acc)
+            acc_event(mut users, exp, v_prop_key, pid, e.ts_ms, e.event_name, e.props_json, sip)
         }
     }
 
-    // Scan memtable
+    // Scan memtable (same helper)
     for e in store.mem_rows {
         if e.event_name != exp.exposure_event && e.event_name != exp.goal_event && (exp.metric_type != "ratio" || e.event_name != exp.denom_event) {
             continue
         }
         let pid = if has_merges { store.people.canonical_readonly(e.person_id) } else { e.person_id }
         if has_tombs && store.people.is_tombstoned(pid) { continue }
-        acc_event(mut users, exp, v_prop_key, pid, e.event_name, e.props_json, sip)
+        acc_event(mut users, exp, v_prop_key, pid, e.ts_ms, e.event_name, e.props_json, sip)
     }
 
     let n_vars = exp.variants.len()

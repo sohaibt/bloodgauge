@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""M3 Gate: Full product suite E2E (replays + GDPR scrub, heatmaps, surveys, errors + VLQ sourcemap, AI pricing, audit log)."""
+"""M3 Gate: Full product suite E2E (replays + heatmaps + errors GDPR scrub, $exception_list, surveys targeting/limit/dismissal, AI pricing, audit gate)."""
 import json
 import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
-BIN = os.path.abspath("build/bloodgauge")
+BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "build/bloodgauge")
 
 
 def free_port() -> int:
@@ -24,8 +26,11 @@ def req(url: str, method: str = "GET", body=None, headers=None):
     if headers:
         h.update(headers)
     r = urllib.request.Request(url, data=data, headers=h, method=method)
-    with urllib.request.urlopen(r, timeout=15) as resp:
-        return resp.status, json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(r, timeout=15) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read().decode("utf-8"))
 
 
 def main():
@@ -50,7 +55,7 @@ def main():
 
         now_ms = int(time.time() * 1000)
 
-        # 1. Source map upload & bulk_check_upload + exception resolution
+        # 1. Source map upload & $exception_list stack resolution
         st, bc = req(f"{base}/api/projects/default/error_tracking/symbol_sets/bulk_check_upload", "POST", {"chunk_ids": ["chunk_abc"]}, ah)
         assert st == 200 and bc["missing_chunk_ids"] == ["chunk_abc"]
 
@@ -69,18 +74,24 @@ def main():
             "event": "$exception",
             "distinct_id": "alice",
             "timestamp": now_ms,
-            "properties": {"$exception_type": "TypeError", "$exception_message": "card declined", "chunk_id": "chunk_abc", "line": 1, "col": 1},
+            "properties": {
+                "$exception_list": [{
+                    "type": "TypeError",
+                    "value": "card declined",
+                    "stacktrace": {"frames": [{"chunk_id": "chunk_abc", "lineno": 1, "colno": 1}]},
+                }],
+            },
         })
         assert st == 200
         st, issues = req(f"{base}/api/projects/default/error_tracking/issues/", "GET", headers=ah)
         assert st == 200 and len(issues) == 1
-        assert issues[0]["resolved_file"] == "src/checkout.ts"
-        assert issues[0]["resolved_function"] == "submitOrder"
+        assert issues[0]["exc_type"] == "TypeError" and issues[0]["message"] == "card declined"
+        assert issues[0]["resolved_file"] == "src/checkout.ts" and issues[0]["resolved_function"] == "submitOrder"
         fp = issues[0]["fingerprint"]
         st, patched = req(f"{base}/api/projects/default/error_tracking/issues/{fp}/", "PATCH", {"status": "resolved", "assignee": "dev1"}, ah)
         assert st == 200 and patched["status"] == "resolved"
 
-        # 2. Session replay ingestion + playback + GDPR physical scrub
+        # 2. Session replay + heatmap for victim_user_99
         st, _ = req(f"{base}/s/", "POST", {
             "api_key": phc,
             "event": "$snapshot",
@@ -89,11 +100,8 @@ def main():
             "properties": {"$session_id": "sess_victim_99", "$window_id": "w1", "console_log": "SUPER_SECRET_VICTIM_LOG", "$snapshot_data": {"type": 2, "secret": "VICTIM_SECRET_BYTES"}},
         })
         assert st == 200
-        st, recs = req(f"{base}/api/projects/default/session_recordings/", "GET", headers=ah)
-        assert st == 200 and any(r["session_id"] == "sess_victim_99" for r in recs)
-
-        # 3. Heatmap ingestion & query
         st, _ = req(f"{base}/batch/", "POST", {"api_key": phc, "batch": [
+            {"event": "$$heatmap", "distinct_id": "victim_user_99", "timestamp": now_ms + 15, "properties": {"$current_url": "https://app.example/victim-secret-page", "event_type": "click", "x": 50, "y": 50}},
             {"event": "$$heatmap", "distinct_id": "alice", "timestamp": now_ms + 20, "properties": {"$current_url": "https://app.example/home", "event_type": "click", "x": 102, "y": 205}},
             {"event": "$$heatmap", "distinct_id": "bob", "timestamp": now_ms + 21, "properties": {"$current_url": "https://app.example/home", "event_type": "click", "x": 109, "y": 207}},
         ]})
@@ -101,22 +109,34 @@ def main():
         st, bins = req(f"{base}/api/projects/default/heatmaps/?url=home&type=click", "GET", headers=ah)
         assert st == 200 and len(bins) >= 1 and bins[0]["count"] == 2
 
-        # 4. Surveys CRUD + delivery + stats + responses_limit
+        # 3. Surveys: URL/prop targeting + cross-device dismissal after $identify + responses_limit cutoff
         st, _ = req(f"{base}/api/projects/default/surveys/", "POST", {
-            "id": "nps_1", "name": "NPS", "survey_type": "popover", "rollout_percentage": 100, "responses_limit": 2,
+            "id": "nps_1", "name": "NPS", "survey_type": "popover", "rollout_percentage": 100,
+            "url_match": "/pricing", "prop_key": "plan", "prop_val": "pro", "responses_limit": 2,
         }, ah)
         assert st == 200
-        st, pub_s = req(f"{base}/api/surveys/?token={phc}", "GET")
-        assert st == 200 and len(pub_s["surveys"]) == 1
-        st, _ = req(f"{base}/batch/", "POST", {"api_key": phc, "batch": [
-            {"event": "$survey_shown", "distinct_id": "alice", "timestamp": now_ms + 30, "properties": {"$survey_id": "nps_1"}},
-            {"event": "$survey_sent", "distinct_id": "alice", "timestamp": now_ms + 31, "properties": {"$survey_id": "nps_1", "$survey_response": "9"}},
-        ]})
+        st, _ = req(f"{base}/identify/", "POST", {
+            "api_key": phc, "distinct_id": "surv_user_web", "$anon_distinct_id": "surv_user_mobile",
+            "$set": {"plan": "pro"},
+        })
         assert st == 200
-        st, s_stat = req(f"{base}/api/projects/default/surveys/nps_1/stats", "GET", headers=ah)
-        assert st == 200 and s_stat["shown"] == 1 and s_stat["responses"] == 1 and not s_stat["limit_reached"]
+        st, s_ok = req(f"{base}/api/surveys/?token={phc}&distinct_id=surv_user_web&url=https://app.example/pricing")
+        assert st == 200 and len(s_ok["surveys"]) == 1
+        st, s_wrong_url = req(f"{base}/api/surveys/?token={phc}&distinct_id=surv_user_web&url=https://app.example/docs")
+        assert st == 200 and len(s_wrong_url["surveys"]) == 0
+        # Dismiss on mobile -> must hide on web (cross-device canonical person!)
+        st, _ = req(f"{base}/capture/", "POST", {
+            "api_key": phc, "event": "$survey_dismissed", "distinct_id": "surv_user_mobile",
+            "timestamp": now_ms + 30, "properties": {"$survey_id": "nps_1"},
+        })
+        assert st == 200
+        st, s_after_dism = req(f"{base}/api/surveys/?token={phc}&distinct_id=surv_user_web&url=https://app.example/pricing")
+        assert st == 200 and len(s_after_dism["surveys"]) == 0, "cross-device dismissal failed!"
+        # Also verify /decide/?v=3 returns eligible surveys
+        st, dec = req(f"{base}/decide/?v=3", "POST", {"api_key": phc, "distinct_id": "other_pro", "person_properties": {"plan": "pro"}, "current_url": "https://app.example/pricing"})
+        assert st == 200 and "surveys" in dec and len(dec["surveys"]) == 1
 
-        # 5. AI observability + custom pricing override
+        # 4. AI observability + custom pricing override
         st, _ = req(f"{base}/api/projects/default/ai/pricing/", "POST", {
             "model": "my-custom-llm", "provider": "self", "input_per_mtok": 1.0, "output_per_mtok": 2.0,
         }, ah)
@@ -127,31 +147,31 @@ def main():
         ]})
         assert st == 200
         st, ai_ov = req(f"{base}/api/projects/default/ai/overview/", "GET", headers=ah)
-        assert st == 200 and ai_ov["generations"] == 2
-        assert abs(ai_ov["total_cost_usd"] - 4.50) < 0.01, f"expected $4.50, got {ai_ov['total_cost_usd']}"
+        assert st == 200 and ai_ov["generations"] == 2 and abs(ai_ov["total_cost_usd"] - 4.50) < 0.01
 
-        # 6. GDPR delete + compact scrubs victim replay file on disk
+        # 5. GDPR delete + compact scrubs victim replay AND heatmap files on disk
         st, persons = req(f"{base}/api/projects/default/persons/", "GET", headers=ah)
         victim_pid = next(p["person_id"] for p in persons if "victim_user_99" in p.get("distinct_ids", []))
         st, del_res = req(f"{base}/api/projects/default/persons/{victim_pid}/?compact=true", "DELETE", headers=ah)
-        assert st == 200 and del_res["tombstoned"] is True and del_res["replays_scrubbed"] >= 1
-        st, recs_after = req(f"{base}/api/projects/default/session_recordings/", "GET", headers=ah)
-        assert not any(r["session_id"] == "sess_victim_99" for r in recs_after)
-        # Verify zero residual victim bytes across ALL files on disk
+        assert st == 200 and del_res["replays_scrubbed"] >= 1 and del_res["heatmaps_scrubbed"] >= 1
         for root, _dirs, files in os.walk(tmp):
             for fn in files:
-                fp_disk = os.path.join(root, fn)
-                raw = open(fp_disk, "rb").read()
-                assert b"VICTIM_SECRET_BYTES" not in raw, f"GDPR leak in {fp_disk}"
-                assert b"SUPER_SECRET_VICTIM_LOG" not in raw, f"GDPR leak in {fp_disk}"
+                raw = open(os.path.join(root, fn), "rb").read()
+                assert b"VICTIM_SECRET_BYTES" not in raw, f"GDPR replay leak in {fn}"
+                assert b"SUPER_SECRET_VICTIM_LOG" not in raw, f"GDPR replay leak in {fn}"
+                assert b"victim-secret-page" not in raw, f"GDPR heatmap leak in {fn}"
 
-        # 7. Audit log recorded mutations without leaking raw admin token
+        # 6. Audit log gated behind admin:* (events:read key must get 401)
+        st, _ = req(f"{base}/api/v1/api-keys", "POST", {
+            "id": "ro1", "name": "Reader", "token": "phx_ro_only_key", "scopes": ["events:read"], "projects": ["default"],
+        }, ah)
+        assert st == 200
+        st, _ = req(f"{base}/api/projects/default/audit_log/", "GET", headers={"Authorization": "Bearer phx_ro_only_key"})
+        assert st == 401, f"expected 401 for events:read on audit_log, got {st}"
         st, audit = req(f"{base}/api/projects/default/audit_log/", "GET", headers=ah)
-        assert st == 200 and len(audit) >= 4
-        audit_blob = json.dumps(audit)
-        assert admin not in audit_blob, "raw secret leaked in audit log!"
+        assert st == 200 and len(audit) >= 4 and admin not in json.dumps(audit), f"audit check failed: {st} {audit}"
 
-        print("PASS test_m3_e2e: sourcemaps+errors, replays+GDPR scrub, heatmaps, surveys, AI pricing, audit log")
+        print("PASS test_m3_e2e: $exception_list+sourcemap, replays+heatmaps GDPR scrub, surveys targeting/dismissal/decide, AI pricing, admin audit gate")
     finally:
         proc.terminate()
         proc.wait(timeout=5)

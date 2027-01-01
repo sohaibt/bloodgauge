@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""M3 Gate: >= 2,000 mutated/malformed requests across M3 + capture endpoints (0 crashes, 0 500s)."""
-import json
+"""M3 Gate: >= 2,000 mutated/malformed requests across M3 + capture endpoints (0 crashes, 0 500s, 0 unexpected 200s)."""
 import os
 import random
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
 
-BIN = os.path.abspath("build/bloodgauge")
+BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "build/bloodgauge")
 
 
 def free_port() -> int:
@@ -70,7 +70,11 @@ def main():
             b"null",
             b"\xff\xfe\xfd\x00",
             b'{"key":"f1","unknown_field":123}',
+            b'{"key":"f_badbool","active":"maybe"}',
+            b'{"key":"f_trunc"',
+            b'{"id":"s_trunc"',
             b'{"key":"../evil","active":true}',
+            b'{"key":".leading","active":true}',
             b'{"key":"f1","rollout_percentage":999}',
             b'{"id":"e1","metric_type":"bogus","goal_event":"x"}',
             b'{"id":"s1","survey_type":"invalid","rollout_percentage":-5}',
@@ -78,20 +82,20 @@ def main():
             b'{"chunk_id":"ok","sourcemap":{"version":2,"mappings":"AAAA"}}',
             b'{"model":"","input_per_mtok":-1,"output_per_mtok":0}',
             b'{"api_key":"phc_wrong","event":"x","distinct_id":"d"}',
-            b'{"api_key":"phc_bloodgauge_default","properties":{"a":' + b"[" * 40 + b"]" * 40 + b"}}",
+            b'{"api_key":"phc_bloodgauge_default","properties":{"a":' + b"[" * 40 + b"}}",
         ]
         rng = random.Random(1337)
         total = 2100
         status_counts = {}
         server_errors = 0
+        unexpected_200 = 0
         for i in range(total):
             path, method, hdrs = rng.choice(endpoints)
-            if i < len(bad_payloads) * 2:
+            if i < len(bad_payloads) * len(endpoints):
                 payload = bad_payloads[i % len(bad_payloads)]
             else:
                 base_p = rng.choice(bad_payloads)
                 if rng.random() < 0.35:
-                    # random byte mutation
                     b = bytearray(base_p)
                     if b:
                         idx = rng.randrange(len(b))
@@ -104,12 +108,16 @@ def main():
             if code >= 500:
                 server_errors += 1
                 print(f"5XX! {path} code={code} payload={payload[:80]!r}")
+            if code == 200:
+                unexpected_200 += 1
+                if unexpected_200 <= 5:
+                    print(f"UNEXPECTED_200! {path} payload={payload[:80]!r}")
 
-        # Verify server is still alive and healthy after fuzz storm
         health_code = send_raw(f"{base}/health", "GET", b"", {})
         assert health_code == 200, f"server unhealthy after fuzz: {health_code}"
         assert server_errors == 0, f"got {server_errors} 5xx responses!"
-        print(f"PASS test_fuzz_m3: {total} requests, 0 crashes, 0 5xx, statuses={status_counts}")
+        assert unexpected_200 == 0, f"got {unexpected_200} unexpected 200 responses on malformed inputs!"
+        print(f"PASS test_fuzz_m3: {total} requests, 0 crashes, 0 5xx, 0 unexpected 200s, statuses={status_counts}")
     finally:
         proc.terminate()
         proc.wait(timeout=5)

@@ -1,0 +1,127 @@
+namespace bloodgauge.flags
+
+/// Clean-room regex matcher supporting ^, $, ., *, +, ?, [a-z0-9^], \d, \w, \s, \. escapes, and |.
+/// Bounded recursion depth prevents catastrophic backtracking on hostile patterns.
+priv fn re_match_class(pat: [u8], pos: u64, ch: u8) -> Option<(bool, u64)> {
+    let i = pos + 1u64 // skip '['
+    if i >= pat.len { return .None }
+    let neg = false
+    if pat[i] == 94u8 { // '^'
+        neg = true
+        i += 1u64
+    }
+    let matched = false
+    while i < pat.len && pat[i] != 93u8 { // ']'
+        let c1 = pat[i]
+        if c1 == 92u8 && i + 1u64 < pat.len {
+            let esc = pat[i + 1u64]
+            if esc == 100u8 { if ch >= 48u8 && ch <= 57u8 { matched = true } }
+            else if esc == 119u8 { if (ch >= 48u8 && ch <= 57u8) || (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8) || ch == 95u8 { matched = true } }
+            else if esc == 115u8 { if ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 { matched = true } }
+            else if ch == esc { matched = true }
+            i += 2u64
+        } else if i + 2u64 < pat.len && pat[i + 1u64] == 45u8 && pat[i + 2u64] != 93u8 {
+            let c2 = pat[i + 2u64]
+            if ch >= c1 && ch <= c2 { matched = true }
+            i += 3u64
+        } else {
+            if ch == c1 { matched = true }
+            i += 1u64
+        }
+    }
+    if i >= pat.len { return .None }
+    .Some((if neg { !matched } else { matched }, i + 1u64))
+}
+
+priv fn re_match_atom(pat: [u8], pos: u64, ch: u8) -> Option<(bool, u64)> {
+    if pos >= pat.len { return .None }
+    let b = pat[pos]
+    if b == 46u8 { return .Some((ch != 10u8, pos + 1u64)) } // '.'
+    if b == 92u8 && pos + 1u64 < pat.len {
+        let e = pat[pos + 1u64]
+        if e == 100u8 { return .Some((ch >= 48u8 && ch <= 57u8, pos + 2u64)) }
+        if e == 119u8 { return .Some(((ch >= 48u8 && ch <= 57u8) || (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8) || ch == 95u8, pos + 2u64)) }
+        if e == 115u8 { return .Some((ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8, pos + 2u64)) }
+        return .Some((ch == e, pos + 2u64))
+    }
+    if b == 91u8 { return re_match_class(pat, pos, ch) }
+    .Some((ch == b, pos + 1u64))
+}
+
+priv fn re_atom_end(pat: [u8], pos: u64) -> u64 {
+    if pos >= pat.len { return pos }
+    if pat[pos] == 92u8 && pos + 1u64 < pat.len { return pos + 2u64 }
+    if pat[pos] == 91u8 {
+        let i = pos + 1u64
+        while i < pat.len && pat[i] != 93u8 {
+            if pat[i] == 92u8 && i + 1u64 < pat.len { i += 2u64 } else { i += 1u64 }
+        }
+        return if i < pat.len { i + 1u64 } else { pat.len }
+    }
+    pos + 1u64
+}
+
+priv fn re_match_here(pat: [u8], p: u64, txt: [u8], t: u64, steps: u64) -> bool {
+    if steps > 4096u64 { return false }
+    if p >= pat.len { return true }
+    if pat[p] == 36u8 && p + 1u64 == pat.len { return t == txt.len }
+    let a_end = re_atom_end(pat, p)
+    if a_end < pat.len && (pat[a_end] == 42u8 || pat[a_end] == 43u8 || pat[a_end] == 63u8) {
+        let q = pat[a_end]
+        let next_p = a_end + 1u64
+        if q == 63u8 { // '?'
+            if t < txt.len {
+                if re_match_atom(pat, p, txt[t]) is .Some((ok, _)) && ok {
+                    if re_match_here(pat, next_p, txt, t + 1u64, steps + 1u64) { return true }
+                }
+            }
+            return re_match_here(pat, next_p, txt, t, steps + 1u64)
+        }
+        let min_c = if q == 43u8 { 1u64 } else { 0u64 }
+        let max_t = t
+        while max_t < txt.len {
+            if re_match_atom(pat, p, txt[max_t]) is .Some((ok, _)) && ok {
+                max_t += 1u64
+            } else {
+                break
+            }
+        }
+        let cur = max_t
+        while true {
+            if cur >= t + min_c {
+                if re_match_here(pat, next_p, txt, cur, steps + 1u64) { return true }
+            }
+            if cur == t { break }
+            cur -= 1u64
+        }
+        return false
+    }
+    if t >= txt.len { return false }
+    match re_match_atom(pat, p, txt[t]) {
+        .Some((ok, np)) => ok && re_match_here(pat, np, txt, t + 1u64, steps + 1u64),
+        .None => false,
+    }
+}
+
+priv fn re_match_branch(pat: [u8], txt: [u8]) -> bool {
+    if pat.len > 0u64 && pat[0] == 94u8 {
+        return re_match_here(pat, 1u64, txt, 0u64, 0u64)
+    }
+    for s in 0..(txt.len + 1u64) {
+        if re_match_here(pat, 0u64, txt, s, 0u64) { return true }
+    }
+    false
+}
+
+/// Match `text` against `pattern` (supports top-level alternation `|`).
+pub fn regex_match(text: str, pattern: str) -> bool {
+    if pattern.is_empty() { return true }
+    let txt = std.bytes.of_str(text).view_of()
+    let branches = pattern.split("|")
+    for b in branches {
+        if re_match_branch(std.bytes.of_str(b).view_of(), txt) {
+            return true
+        }
+    }
+    false
+}

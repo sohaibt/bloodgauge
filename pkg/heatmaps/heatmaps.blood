@@ -103,3 +103,51 @@ pub fn query_heatmap(
     let _ = bins.for_each { _k, v => out.push(v.clone()) }
     out
 }
+
+/// Physically scrub all heatmap points belonging to tombstoned persons from `.bgh` files.
+pub fn scrub_tombstones(store: bloodgauge.columnar.ProjectStore) -> u64 needs { std.sys.Fs } {
+    if store.people.tombstoned.is_empty() { return 0u64 }
+    let dir = heat_dir(store.root_dir)
+    if !(std.sys.Fs.exists(dir) catch { _ => false }) { return 0u64 }
+    let entries = std.sys.Fs.list(dir) catch { _ => return 0u64 }
+    let has_merges = store.people.has_merges
+    let scrubbed = 0u64
+    for ent in entries {
+        let name = ent.name.clone()
+        if !name.ends_with(".bgh") { continue }
+        let path = std.path.join(dir, name)
+        let txt = std.sys.Fs.read_text(path) catch { _ => continue }
+        let kept = Vec.new<str>()
+        let dirty = false
+        for line in txt.lines() {
+            let ln = line.trim()
+            if ln.is_empty() { continue }
+            if (try std.json.decode<HeatPoint>(ln)) is .Ok(pt) {
+                let pid = if has_merges { store.people.canonical_readonly(pt.person_id) } else { pt.person_id }
+                if store.people.is_tombstoned(pid) {
+                    scrubbed += 1u64
+                    dirty = true
+                } else {
+                    kept.push(ln.clone())
+                }
+            }
+        }
+        if dirty {
+            if kept.is_empty() {
+                let _ = std.sys.Fs.remove(path) catch { _ => () }
+            } else {
+                let joined = ""
+                for k in kept { joined = "${joined}${k}\n" }
+                let tmp = "${path}.tmp"
+                let _ = std.sys.Fs.remove(tmp) catch { _ => () }
+                if (try std.sys.Fs.open(tmp, std.sys.OpenHow.ReadWriteCreate)) is .Ok(fd) {
+                    let _ = std.sys.Fs.write_at(fd, 0u64, std.bytes.of_str(joined).view_of()) catch { _ => 0u64 }
+                    let _ = std.sys.Fs.sync(fd, std.os.SyncMode.Ordered) catch { _ => () }
+                    let _ = try std.sys.Fs.close(move fd)
+                    let _ = std.sys.Fs.rename(tmp, path) catch { _ => () }
+                }
+            }
+        }
+    }
+    scrubbed
+}

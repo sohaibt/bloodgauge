@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""M3 Gate: >= 10,000 randomized feature flag evaluations verified against exact PostHog SHA-1 local evaluation."""
+"""M3 Gate: >= 10,000 randomized flag evals + regex + continuity + evaluation_contexts + local_evaluation."""
 import hashlib
 import json
 import os
 import random
+import re
 import shutil
 import socket
 import subprocess
@@ -12,7 +13,7 @@ import tempfile
 import time
 import urllib.request
 
-BIN = os.path.abspath("build/bloodgauge")
+BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "build/bloodgauge")
 
 
 def posthog_hash(key_prefix: str, distinct_id: str, salt: str = "") -> float:
@@ -39,6 +40,10 @@ def match_filter(f: dict, props: dict) -> bool:
         return target.lower() in actual.lower()
     if op == "not_icontains":
         return target.lower() not in actual.lower()
+    if op == "regex":
+        return re.search(target, actual) is not None
+    if op == "not_regex":
+        return re.search(target, actual) is None
     if op == "in":
         return actual in [x.strip() for x in target.split(",")]
     if op == "gt":
@@ -52,20 +57,24 @@ def match_filter(f: dict, props: dict) -> bool:
     return False
 
 
-def eval_ref(flags: dict, key: str, did: str, device_id: str, pprops: dict, depth: int = 0):
+def eval_ref(flags: dict, key: str, did: str, device_id: str, pprops: dict, ctxs: list, depth: int = 0):
     if depth > 16 or key not in flags:
         return False
     f = flags[key]
     if not f["active"]:
         return False
+    ev_ctxs = f.get("evaluation_contexts", [])
+    if ev_ctxs:
+        if not ctxs or not any(c in ev_ctxs for c in ctxs):
+            return False
     for dep in f.get("depends_on", []):
-        if dep == key or not eval_ref(flags, dep, did, device_id, pprops, depth + 1):
+        if dep == key or not eval_ref(flags, dep, did, device_id, pprops, ctxs, depth + 1):
             return False
     for flt in f.get("filters", []):
         if not match_filter(flt, pprops):
             return False
     bid = device_id if f.get("bucketing_identifier") == "device_id" and device_id else did
-    if posthog_hash(f["key"], bid, "") >= f["rollout_percentage"] / 100.0:
+    if f["rollout_percentage"] < 100 and posthog_hash(f["key"], bid, "") >= f["rollout_percentage"] / 100.0:
         return False
     variants = f.get("variants", [])
     if variants:
@@ -136,77 +145,66 @@ def main():
                     {"key": "v2", "rollout_percentage": 33},
                 ],
             },
-            {
-                "key": "dep_child",
-                "active": True,
-                "rollout_percentage": 100,
-                "depends_on": ["rollout_50"],
-            },
-            {
-                "key": "device_bucket",
-                "active": True,
-                "rollout_percentage": 50,
-                "bucketing_identifier": "device_id",
-            },
-            {
-                "key": "country_in",
-                "active": True,
-                "rollout_percentage": 100,
-                "filters": [{"key": "country", "op": "in", "value": "US,DE,JP"}],
-            },
-            {
-                "key": "email_contains",
-                "active": True,
-                "rollout_percentage": 100,
-                "filters": [{"key": "email", "op": "icontains", "value": "@acme.com"}],
-            },
-            {
-                "key": "email_set",
-                "active": True,
-                "rollout_percentage": 100,
-                "filters": [{"key": "email", "op": "is_set", "value": ""}],
-            },
+            {"key": "dep_child", "active": True, "rollout_percentage": 100, "depends_on": ["rollout_50"]},
+            {"key": "device_bucket", "active": True, "rollout_percentage": 50, "bucketing_identifier": "device_id"},
+            {"key": "country_in", "active": True, "rollout_percentage": 100, "filters": [{"key": "country", "op": "in", "value": "US,DE,JP"}]},
+            {"key": "email_regex", "active": True, "rollout_percentage": 100, "filters": [{"key": "email", "op": "regex", "value": "^u[0-9]+@acme\\.com$|@vip\\.io$"}]},
+            {"key": "ctx_gated", "active": True, "rollout_percentage": 100, "evaluation_contexts": ["web"]},
         ]
 
         flags_map = {}
         for fd in flag_defs:
             st, _ = req(f"{base}/api/projects/default/feature_flags/", "POST", fd, ah)
-            assert st == 200, f"failed create {fd['key']}: {st}"
+            assert st == 200
             flags_map[fd["key"]] = fd
+
+        # Verify PostHog local_evaluation endpoint JSON shape
+        st, le = req(f"{base}/api/feature_flag/local_evaluation?token={phc}")
+        assert st == 200 and "flags" in le and "group_type_mapping" in le and "cohorts" in le and len(le["flags"]) == 10
 
         rng = random.Random(42)
         plans = ["free", "pro", "enterprise"]
         countries = ["US", "DE", "JP", "GB", "FR", "JO"]
-        n_users = 1050  # 1050 users * 10 flags = 10,500 evaluations
+        n_users = 1050  # 10,500 evaluations
         total_evals = 0
         mismatches = 0
         for i in range(n_users):
             did = f"user_{i}"
             dev = f"dev_{i % 300}"
-            props = {
-                "plan": rng.choice(plans),
-                "seats": str(rng.randint(1, 20)),
-                "country": rng.choice(countries),
-            }
+            ctxs = [] if i % 3 == 0 else (["web"] if i % 3 == 1 else ["ios"])
+            props = {"plan": rng.choice(plans), "seats": str(rng.randint(1, 20)), "country": rng.choice(countries)}
             if rng.random() > 0.3:
-                props["email"] = f"u{i}@{'acme.com' if rng.random() > 0.5 else 'example.org'}"
+                props["email"] = f"u{i}@{'acme.com' if rng.random() > 0.5 else ('vip.io' if rng.random() > 0.5 else 'example.org')}"
             st, body = req(
                 f"{base}/flags/?v=2",
                 "POST",
-                {"api_key": phc, "distinct_id": did, "device_id": dev, "person_properties": props},
+                {"api_key": phc, "distinct_id": did, "device_id": dev, "person_properties": props, "evaluation_contexts": ctxs},
             )
             assert st == 200
             got = body["featureFlags"]
             for k in flags_map:
-                exp = eval_ref(flags_map, k, did, dev, props)
+                exp = eval_ref(flags_map, k, did, dev, props, ctxs)
                 total_evals += 1
                 if got.get(k) != exp:
                     mismatches += 1
                     if mismatches <= 5:
-                        print(f"MISMATCH u={did} flag={k}: got={got.get(k)} exp={exp}")
+                        print(f"MISMATCH u={did} flag={k} ctxs={ctxs} props={props}: got={got.get(k)} exp={exp}")
 
         assert mismatches == 0, f"{mismatches} mismatches out of {total_evals}"
-        print(f"PASS test_flags_parity: {total_evals}/{total_evals} exact matches (10 flags x {n_users} users)")
+
+        # Verify ensure_experience_continuity across $identify
+        st, _ = req(f"{base}/api/projects/default/feature_flags/", "POST", {
+            "key": "cont_flag", "active": True, "rollout_percentage": 100, "ensure_experience_continuity": True,
+            "variants": [{"key": "a", "rollout_percentage": 50}, {"key": "b", "rollout_percentage": 50}],
+        }, ah)
+        assert st == 200
+        st, _ = req(f"{base}/identify/", "POST", {"api_key": phc, "distinct_id": "known_alice", "$anon_distinct_id": "anon_alice_99"})
+        assert st == 200
+        st, f_anon = req(f"{base}/flags/?v=2", "POST", {"api_key": phc, "distinct_id": "anon_alice_99"})
+        st, f_known = req(f"{base}/flags/?v=2", "POST", {"api_key": phc, "distinct_id": "known_alice"})
+        assert f_anon["featureFlags"]["cont_flag"] == f_known["featureFlags"]["cont_flag"], "continuity broken across $identify!"
+
+        print(f"PASS test_flags_parity: {total_evals}/{total_evals} exact + regex + ctx + local_eval + continuity")
     finally:
         proc.terminate()
         proc.wait(timeout=5)

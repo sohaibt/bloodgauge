@@ -46,6 +46,7 @@ pub struct FlagDef {
 pub struct EvalCtx {
     pub distinct_id: str
     pub device_id: str
+    pub earliest_distinct_id: str
     pub person_props: std.SecureMap<str, str>
     pub group_key: str
     pub group_props: std.SecureMap<str, str>
@@ -82,6 +83,7 @@ pub fn FlagValue.to_json(v: FlagValue) -> str {
 /// Validate flag key characters ([A-Za-z0-9._-], 1..=128).
 pub fn is_valid_key(key: str) -> bool {
     if key.is_empty() || key.len() > 128u64 { return false }
+    if key.starts_with(".") || key.contains("..") { return false }
     let raw = std.bytes.of_str(key)
     for i in 0..raw.len() {
         let b = raw[i]
@@ -104,7 +106,10 @@ pub fn is_valid_op(op: str) -> bool {
 
 /// Parse a flag definition strictly, rejecting ANY unknown top-level JSON field with HTTP 400.
 pub fn parse_and_validate_flag(raw_json: str, now_ms: i64, sip_key: std.crypto.SipKey) -> FlagDef fails { FlagError } {
-    let m = bloodgauge.columnar.parse_top_level_props(raw_json, sip_key)
+    let m = bloodgauge.core.parse_json_object_raw(raw_json, sip_key) catch {
+        bloodgauge.core.GaugeError.BadInput { msg } => fail FlagError.BadInput { msg: msg },
+        _ => fail FlagError.BadInput { msg: "invalid flag JSON" },
+    }
     let allowed: Vec<str> = [
         "key", "flag_key", "active", "enabled", "rollout_percentage", "rollout_pct",
         "filters", "variants", "payload_json", "cohort_id", "group_type", "depends_on",
@@ -131,9 +136,17 @@ pub fn parse_and_validate_flag(raw_json: str, now_ms: i64, sip_key: std.crypto.S
         fail FlagError.BadInput { msg: "invalid flag key" }
     }
     let active = match m.get_cloned_str("active") {
-        .Some(v) => bloodgauge.columnar.unquote_prop_value(v).lower() == "true",
+        .Some(v) => {
+            let s = v.trim()
+            if s == "true" { true } else if s == "false" { false }
+            else { fail FlagError.BadInput { msg: "active must be a JSON boolean" } }
+        },
         .None => match m.get_cloned_str("enabled") {
-            .Some(v2) => bloodgauge.columnar.unquote_prop_value(v2).lower() == "true",
+            .Some(v2) => {
+                let s2 = v2.trim()
+                if s2 == "true" { true } else if s2 == "false" { false }
+                else { fail FlagError.BadInput { msg: "enabled must be a JSON boolean" } }
+            },
             .None => true,
         },
     }
@@ -194,7 +207,11 @@ pub fn parse_and_validate_flag(raw_json: str, now_ms: i64, sip_key: std.crypto.S
         .None => .None,
     }
     let cont_opt: Option<bool> = match m.get_cloned_str("ensure_experience_continuity") {
-        .Some(ec) => .Some(bloodgauge.columnar.unquote_prop_value(ec).lower() == "true"),
+        .Some(ec) => {
+            let s = ec.trim()
+            if s == "true" { .Some(true) } else if s == "false" { .Some(false) }
+            else { fail FlagError.BadInput { msg: "ensure_experience_continuity must be a JSON boolean" } }
+        },
         .None => .None,
     }
     let rt_opt: Option<str> = match m.get_cloned_str("evaluation_runtime") {
@@ -265,8 +282,8 @@ pub fn match_filter(f: PropertyFilter, props: std.SecureMap<str, str>) -> bool {
         "is_not" => actual != target,
         "icontains" | "contains" => actual.lower().contains(target.lower()),
         "not_icontains" => !actual.lower().contains(target.lower()),
-        "regex" => actual.contains(target),
-        "not_regex" => !actual.contains(target),
+        "regex" => regex_match(actual, target),
+        "not_regex" => !regex_match(actual, target),
         "in" => {
             let parts = target.split(",")
             for p in parts {
@@ -332,7 +349,10 @@ pub fn eval_flag_by_key(
             return (FlagValue.Bool { on: false }, .None)
         }
     }
-    if !f.evaluation_contexts.is_empty() && !ctx.contexts.is_empty() {
+    if !f.evaluation_contexts.is_empty() {
+        if ctx.contexts.is_empty() {
+            return (FlagValue.Bool { on: false }, .None)
+        }
         let matched_ctx = false
         for ec in f.evaluation_contexts {
             if ctx.contexts.contains(ec) { matched_ctx = true; break }
@@ -370,18 +390,22 @@ pub fn eval_flag_by_key(
         }
     }
 
-    // Choose bucketing ID (group_key / device_id / distinct_id)
+    // Choose bucketing ID (group_key / device_id / continuity earliest_distinct_id / distinct_id)
     let bucket_id = if f.group_type is .Some(gt) && !gt.is_empty() && !ctx.group_key.is_empty() {
         ctx.group_key
     } else if (f.bucketing_identifier ?? "distinct_id") == "device_id" && !ctx.device_id.is_empty() {
         ctx.device_id
+    } else if (f.ensure_experience_continuity ?? false) && !ctx.earliest_distinct_id.is_empty() {
+        ctx.earliest_distinct_id
     } else {
         ctx.distinct_id
     }
 
-    let h = posthog_hash(f.key, bucket_id, "")
-    if h >= (f.rollout_percentage.to_f64() / 100.0) {
-        return (FlagValue.Bool { on: false }, .None)
+    if f.rollout_percentage < 100u64 {
+        let h = posthog_hash(f.key, bucket_id, "")
+        if h >= (f.rollout_percentage.to_f64() / 100.0) {
+            return (FlagValue.Bool { on: false }, .None)
+        }
     }
 
     // Multivariate variant selection using PostHog's "variant" salt
@@ -454,6 +478,55 @@ pub fn save_project_flags(root_dir: str, project_id: str, flags: [FlagDef]) need
     std.sys.Fs.make_dir_all(dir) catch { _ => fail FlagError.Io { msg: "failed to create project dir" } }
     let path = flags_path(root_dir, project_id)
     let tmp = "${path}.tmp"
-    std.sys.write_text(tmp, std.json.encode(flags.to_vec())) catch { _ => fail FlagError.Io { msg: "failed to write flags.json" } }
+    let data = std.json.encode(flags.to_vec())
+    let _ = std.sys.Fs.remove(tmp) catch { _ => () }
+    let fd = std.sys.Fs.open(tmp, std.sys.OpenHow.ReadWriteCreate) catch { _ => fail FlagError.Io { msg: "failed to open flags.json.tmp" } }
+    let _ = std.sys.Fs.write_at(fd, 0u64, std.bytes.of_str(data).view_of()) catch { _ => { let _ = try std.sys.Fs.close(move fd); fail FlagError.Io { msg: "failed to write flags.json.tmp" } } }
+    let _ = std.sys.Fs.sync(fd, std.os.SyncMode.Ordered) catch { _ => () }
+    let _ = try std.sys.Fs.close(move fd)
     std.sys.Fs.rename(tmp, path) catch { _ => fail FlagError.Io { msg: "failed to rename flags.json" } }
+}
+
+/// Convert internal FlagDef list to standard PostHog `/api/feature_flag/local_evaluation` JSON shape.
+pub fn to_posthog_local_eval_json(flags: [FlagDef]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"flags\":[")
+    for i in 0..flags.len {
+        let f = flags[i]
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"id\":${i + 1u64},\"name\":")
+        std.json.push_str_with(mut out, f.key, std.json.PutStrOptions {})
+        out.push_str(",\"key\":")
+        std.json.push_str_with(mut out, f.key, std.json.PutStrOptions {})
+        out.push_str(",\"active\":${if f.active { "true" } else { "false" }}")
+        out.push_str(",\"ensure_experience_continuity\":${if (f.ensure_experience_continuity ?? false) { "true" } else { "false" }}")
+        out.push_str(",\"filters\":{\"groups\":[{\"properties\":[")
+        for j in 0..f.filters.len() {
+            let fl = f.filters[j]
+            if j > 0u64 { out.push_byte(44u8) }
+            out.push_str("{\"key\":")
+            std.json.push_str_with(mut out, fl.key, std.json.PutStrOptions {})
+            out.push_str(",\"type\":\"person\",\"operator\":")
+            std.json.push_str_with(mut out, fl.op, std.json.PutStrOptions {})
+            out.push_str(",\"value\":")
+            std.json.push_str_with(mut out, fl.value, std.json.PutStrOptions {})
+            out.push_byte(125u8)
+        }
+        out.push_str("],\"rollout_percentage\":${f.rollout_percentage}}]")
+        if !f.variants.is_empty() {
+            out.push_str(",\"multivariate\":{\"variants\":[")
+            for k in 0..f.variants.len() {
+                let v = f.variants[k]
+                if k > 0u64 { out.push_byte(44u8) }
+                out.push_str("{\"key\":")
+                std.json.push_str_with(mut out, v.key, std.json.PutStrOptions {})
+                out.push_str(",\"rollout_percentage\":${v.rollout_percentage}}")
+            }
+            out.push_str("]}")
+        }
+        out.push_byte(125u8)
+        out.push_byte(125u8)
+    }
+    out.push_str("],\"group_type_mapping\":{},\"cohorts\":{}}")
+    out.to_str() catch { _ => "{\"flags\":[],\"group_type_mapping\":{},\"cohorts\":{}}" }
 }

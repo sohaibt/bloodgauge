@@ -37,6 +37,7 @@ pub struct ResolvedFrame {
 
 pub fn is_valid_chunk_id(id: str) -> bool {
     if id.is_empty() || id.len() > 128u64 { return false }
+    if id.starts_with(".") || id.contains("..") { return false }
     let raw = std.bytes.of_str(id)
     for i in 0..raw.len() {
         let b = raw[i]
@@ -77,9 +78,15 @@ pub fn store_sourcemap(store_root: str, chunk_id: str, map_json: str) -> u64 nee
     let path = std.path.join(dir, "${chunk_id}.bgm")
     let tmp = "${path}.tmp"
     let encoded = std.json.encode(idx)
-    let _ = std.sys.Fs.write(tmp, std.bytes.of_str(encoded)) catch {
+    let _ = std.sys.Fs.remove(tmp) catch { _ => () }
+    let fd = std.sys.Fs.open(tmp, std.sys.OpenHow.ReadWriteCreate) catch {
         e => fail MapError.Io { msg: "${e}" }
     }
+    let _ = std.sys.Fs.write_at(fd, 0u64, std.bytes.of_str(encoded).view_of()) catch {
+        e => { let _ = try std.sys.Fs.close(move fd); fail MapError.Io { msg: "${e}" } }
+    }
+    let _ = std.sys.Fs.sync(fd, std.os.SyncMode.Ordered) catch { _ => () }
+    let _ = try std.sys.Fs.close(move fd)
     let _ = std.sys.Fs.rename(tmp, path) catch {
         e => fail MapError.Io { msg: "${e}" }
     }

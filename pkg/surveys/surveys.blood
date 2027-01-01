@@ -44,7 +44,10 @@ pub struct SurveyResponseRow {
 }
 
 pub fn parse_and_validate_survey(raw_json: str, now_ms: i64, sip_key: std.crypto.SipKey) -> SurveyDef fails { SurveyError } {
-    let m = bloodgauge.columnar.parse_top_level_props(raw_json, sip_key)
+    let m = bloodgauge.core.parse_json_object_raw(raw_json, sip_key) catch {
+        bloodgauge.core.GaugeError.BadInput { msg } => fail SurveyError.BadInput { msg: msg },
+        _ => fail SurveyError.BadInput { msg: "invalid survey JSON" },
+    }
     let allowed: Vec<str> = [
         "id", "name", "active", "survey_type", "type", "questions_json", "questions",
         "url_match", "selector_match", "event_trigger", "prop_key", "prop_val",
@@ -69,7 +72,11 @@ pub fn parse_and_validate_survey(raw_json: str, now_ms: i64, sip_key: std.crypto
         .None => id.clone(),
     }
     let active = match m.get_cloned_str("active") {
-        .Some(v) => bloodgauge.columnar.unquote_prop_value(v).lower() == "true",
+        .Some(v) => {
+            let s = v.trim()
+            if s == "true" { true } else if s == "false" { false }
+            else { fail SurveyError.BadInput { msg: "active must be a JSON boolean" } }
+        },
         .None => true,
     }
     let stype = match m.get_cloned_str("survey_type") {
@@ -133,9 +140,15 @@ pub fn save_surveys(store: bloodgauge.columnar.ProjectStore, surveys: Vec<Survey
     let path = std.path.join(store.root_dir, "surveys.json")
     let tmp = "${path}.tmp"
     let data = std.json.encode(surveys)
-    let _ = std.sys.Fs.write(tmp, std.bytes.of_str(data)) catch {
+    let _ = std.sys.Fs.remove(tmp) catch { _ => () }
+    let fd = std.sys.Fs.open(tmp, std.sys.OpenHow.ReadWriteCreate) catch {
         e => fail SurveyError.Io { msg: "${e}" }
     }
+    let _ = std.sys.Fs.write_at(fd, 0u64, std.bytes.of_str(data).view_of()) catch {
+        e => { let _ = try std.sys.Fs.close(move fd); fail SurveyError.Io { msg: "${e}" } }
+    }
+    let _ = std.sys.Fs.sync(fd, std.os.SyncMode.Ordered) catch { _ => () }
+    let _ = try std.sys.Fs.close(move fd)
     let _ = std.sys.Fs.rename(tmp, path) catch {
         e => fail SurveyError.Io { msg: "${e}" }
     }
@@ -268,7 +281,8 @@ pub fn eligible_surveys(
         if !s.prop_key.is_empty() {
             match person_props.get_cloned_str(s.prop_key) {
                 .Some(v) => {
-                    if !s.prop_val.is_empty() && v != s.prop_val { continue }
+                    let uv = bloodgauge.columnar.unquote_prop_value(v)
+                    if !s.prop_val.is_empty() && uv != s.prop_val { continue }
                 },
                 .None => continue,
             }

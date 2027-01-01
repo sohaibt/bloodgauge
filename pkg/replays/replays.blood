@@ -24,6 +24,7 @@ pub struct ReplaySummary {
 
 pub fn is_valid_session_id(sid: str) -> bool {
     if sid.is_empty() || sid.len() > 128u64 { return false }
+    if sid.starts_with(".") || sid.contains("..") { return false }
     let raw = std.bytes.of_str(sid)
     for i in 0..raw.len() {
         let b = raw[i]

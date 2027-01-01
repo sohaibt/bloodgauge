@@ -42,6 +42,15 @@ pub fn main() -> u8 {
                 } else if (a == "--data" || a == "--db") && i + 1u64 < args.len() {
                     data_dir = args[i + 1u64].clone()
                     i += 2u64
+                } else if a == "--admin-token" && i + 1u64 < args.len() {
+                    admin_token = args[i + 1u64].clone()
+                    i += 2u64
+                } else if a == "--rate-limit" && i + 1u64 < args.len() {
+                    rps = std.num.parse_u64(args[i + 1u64]) catch { _ => rps }
+                    i += 2u64
+                } else if a == "--max-body-bytes" && i + 1u64 < args.len() {
+                    max_body = std.num.parse_u64(args[i + 1u64]) catch { _ => max_body }
+                    i += 2u64
                 } else {
                     i += 1u64
                 }

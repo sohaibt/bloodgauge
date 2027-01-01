@@ -53,13 +53,68 @@ pub fn index_m3_events(
             }
         } else if name == "$$exception" {
             let etype = m3_prop_str(m, "$$exception_type")
-            if etype.is_empty() { etype = m3_prop_str(m, "type") }
-            if etype.is_empty() { etype = "Error" }
             let emsg = m3_prop_str(m, "$$exception_message")
-            if emsg.is_empty() { emsg = m3_prop_str(m, "message") }
             let chunk_id = m3_prop_str(m, "chunk_id")
             let line = m3_prop_u64(m, "line")
             let col = m3_prop_u64(m, "col")
+            // Support standard PostHog $exception_list array
+            if m.get_cloned_str("$$exception_list") is .Some(elist_raw) {
+                if elist_raw.starts_with("[") {
+                    let s_type = ""
+                    let s_val = ""
+                    let t_key = "\"type\":"
+                    let v_key = "\"value\":"
+                    let c_key = "\"chunk_id\":"
+                    let l_key = "\"lineno\":"
+                    let co_key = "\"colno\":"
+                    if (try elist_raw.find(t_key)) is .Ok(ti) {
+                        let rest = elist_raw[(ti + t_key.len())..elist_raw.len()].trim()
+                        if rest.starts_with("\"") {
+                            let endq = rest[1..rest.len()].find("\"") catch { _ => 0u64 }
+                            if endq > 0u64 { s_type = rest[1..(endq + 1u64)].clone() }
+                        }
+                    }
+                    if (try elist_raw.find(v_key)) is .Ok(vi) {
+                        let rest = elist_raw[(vi + v_key.len())..elist_raw.len()].trim()
+                        if rest.starts_with("\"") {
+                            let endq = rest[1..rest.len()].find("\"") catch { _ => 0u64 }
+                            if endq > 0u64 { s_val = rest[1..(endq + 1u64)].clone() }
+                        }
+                    }
+                    if chunk_id.is_empty() {
+                        if (try elist_raw.find(c_key)) is .Ok(ci) {
+                            let rest = elist_raw[(ci + c_key.len())..elist_raw.len()].trim()
+                            if rest.starts_with("\"") {
+                                let endq = rest[1..rest.len()].find("\"") catch { _ => 0u64 }
+                                if endq > 0u64 { chunk_id = rest[1..(endq + 1u64)].clone() }
+                            }
+                        }
+                    }
+                    if line == 0u64 {
+                        if (try elist_raw.find(l_key)) is .Ok(li) {
+                            let rest = elist_raw[(li + l_key.len())..elist_raw.len()].trim()
+                            let end_n = 0u64
+                            let rb = std.bytes.of_str(rest)
+                            while end_n < rb.len() && rb[end_n] >= 48u8 && rb[end_n] <= 57u8 { end_n += 1u64 }
+                            if end_n > 0u64 { line = std.num.parse_u64(rest[0..end_n]) catch { _ => 0u64 } }
+                        }
+                    }
+                    if col == 0u64 {
+                        if (try elist_raw.find(co_key)) is .Ok(coi) {
+                            let rest = elist_raw[(coi + co_key.len())..elist_raw.len()].trim()
+                            let end_n = 0u64
+                            let rb = std.bytes.of_str(rest)
+                            while end_n < rb.len() && rb[end_n] >= 48u8 && rb[end_n] <= 57u8 { end_n += 1u64 }
+                            if end_n > 0u64 { col = std.num.parse_u64(rest[0..end_n]) catch { _ => 0u64 } }
+                        }
+                    }
+                    if etype.is_empty() && !s_type.is_empty() { etype = s_type }
+                    if emsg.is_empty() && !s_val.is_empty() { emsg = s_val }
+                }
+            }
+            if etype.is_empty() { etype = m3_prop_str(m, "type") }
+            if etype.is_empty() { etype = "Error" }
+            if emsg.is_empty() { emsg = m3_prop_str(m, "message") }
             let _ = bloodgauge.errors.capture_exception(store.root_dir, ev.ts_ms, canon, etype, emsg, chunk_id, line, col)
         } else {
             let x_raw = m.get_cloned_str("x")
@@ -90,6 +145,7 @@ pub fn eval_flags_v2_json(
     current_url: str,
     now_ms: i64,
     sip_key: std.crypto.SipKey,
+    include_surveys: bool,
 ) -> str needs { std.sys.Fs } {
     let flags = bloodgauge.flags.load_project_flags(data_dir, project_id)
     let raw_pid = store.people.distinct_to_person.get_cloned_str(distinct_id) ?? 0u64
@@ -112,9 +168,16 @@ pub fn eval_flags_v2_json(
             cohort_bms.insert(c.id.lower(), bm)
         }
     }
+    let earliest_did = distinct_id.clone()
+    if canon_pid > 0u64 {
+        if store.people.person_distinct_ids.lookup(canon_pid) is .Some(dids) && !dids.is_empty() {
+            earliest_did = dids[0].clone()
+        }
+    }
     let ctx = bloodgauge.flags.EvalCtx {
         distinct_id: distinct_id.clone(),
         device_id: device_id.clone(),
+        earliest_distinct_id: earliest_did,
         person_props: p_props,
         group_key: group_key.clone(),
         group_props: g_props,
@@ -123,7 +186,15 @@ pub fn eval_flags_v2_json(
         cohort_bitmaps: cohort_bms,
         person_id: canon_pid,
     }
-    bloodgauge.flags.eval_all_json(flags.view_of(), ctx)
+    let out = bloodgauge.flags.eval_all_json(flags.view_of(), ctx)
+    if include_surveys {
+        let elig = bloodgauge.surveys.eligible_surveys(store, distinct_id, canon_pid, current_url, bloodgauge.columnar.parse_top_level_props(person_props_json, sip_key))
+        let sj = std.json.encode(elig)
+        if out.ends_with("}") {
+            return "${out[0..(out.len() - 1u64)]},\"surveys\":${sj}}"
+        }
+    }
+    out
 }
 
 /// Dispatch M3 project-scoped routes under `/api/projects/:id/...`.
@@ -148,7 +219,11 @@ pub fn dispatch_project_m3(
     }
 
     // Feature Flags CRUD & local_evaluation & remote_config
-    if method == http.Method.Get && (sub == "/feature_flags" || sub == "/feature_flags/" || sub == "/feature_flags/local_evaluation" || sub == "/feature_flags/local_evaluation/") {
+    if method == http.Method.Get && (sub == "/feature_flags/local_evaluation" || sub == "/feature_flags/local_evaluation/") {
+        let flags = bloodgauge.flags.load_project_flags(data_dir, proj_id)
+        return .Some(json_resp(200u16, bloodgauge.flags.to_posthog_local_eval_json(flags.view_of()), false))
+    }
+    if method == http.Method.Get && (sub == "/feature_flags" || sub == "/feature_flags/") {
         let flags = bloodgauge.flags.load_project_flags(data_dir, proj_id)
         return .Some(json_resp(200u16, std.json.encode(flags), false))
     }
@@ -234,10 +309,9 @@ pub fn dispatch_project_m3(
         if method == http.Method.Post && !action.is_empty() {
             let variant_opt = ""
             if body_bytes.len > 0u64 {
-                if (try std.text.from_utf8_slice(body_bytes)) is .Ok(btxt) {
-                    let bm = bloodgauge.columnar.parse_top_level_props(btxt, sip_key)
-                    variant_opt = m3_prop_str(bm, "variant")
-                }
+                let btxt = std.text.from_utf8_slice(body_bytes) catch { _ => return .Some(err_json(400u16, "invalid UTF-8", false)) }
+                let bm = bloodgauge.core.parse_json_object_raw(btxt, sip_key) catch { _ => return .Some(err_json(400u16, "invalid action JSON", false)) }
+                variant_opt = bloodgauge.core.raw_map_str(bm, "variant")
             }
             let updated = bloodgauge.experiments.apply_lifecycle(exps[idx], action, variant_opt, tnow) catch {
                 bloodgauge.experiments.ExpError.BadInput { msg } => return .Some(err_json(400u16, msg, false)),
@@ -245,6 +319,46 @@ pub fn dispatch_project_m3(
             }
             exps[idx] = updated.clone()
             let _ = bloodgauge.experiments.save_experiments(st, exps) catch { _ => return .Some(err_json(500u16, "experiment save error", false)) }
+            // Sync backing multivariate feature flag in flags.json
+            let pflags = bloodgauge.flags.load_project_flags(data_dir, proj_id)
+            let is_active = updated.status == "running" || updated.status == "shipped"
+            let rollout_pct = if updated.status == "shipped" { 100u64 } else { 100u64 - updated.holdout_pct }
+            let fvars = Vec.new<bloodgauge.flags.FlagVariant>()
+            if updated.status == "shipped" {
+                if updated.shipped_variant is .Some(sv) {
+                    fvars.push(bloodgauge.flags.FlagVariant { key: sv.clone(), rollout_percentage: 100u64, payload_json: .None })
+                }
+            } else {
+                let n_v = updated.variants.len()
+                let base_pct = 100u64 / n_v
+                let rem_pct = 100u64 - base_pct * n_v
+                for vi in 0..n_v {
+                    let vp = base_pct + (if vi == 0u64 { rem_pct } else { 0u64 })
+                    fvars.push(bloodgauge.flags.FlagVariant { key: updated.variants[vi].clone(), rollout_percentage: vp, payload_json: .None })
+                }
+            }
+            let bflag = bloodgauge.flags.FlagDef {
+                key: updated.feature_flag_key.clone(),
+                active: is_active,
+                rollout_percentage: rollout_pct,
+                filters: [],
+                variants: fvars,
+                payload_json: .None,
+                cohort_id: .None,
+                group_type: .None,
+                depends_on: [],
+                ensure_experience_continuity: .Some(true),
+                evaluation_runtime: .None,
+                evaluation_contexts: [],
+                bucketing_identifier: .None,
+                updated_at_ms: tnow,
+            }
+            let frep = false
+            for fi in 0..pflags.len() {
+                if pflags[fi].key == bflag.key { pflags[fi] = bflag.clone(); frep = true; break }
+            }
+            if !frep { pflags.push(bflag) }
+            let _ = bloodgauge.flags.save_project_flags(data_dir, proj_id, pflags.view_of()) catch { _ => () }
             bloodgauge.audit.record(data_dir, proj_id, actor, action, "experiment", eid, "status=${updated.status}", tnow)
             return .Some(json_resp(200u16, std.json.encode(updated), false))
         }
@@ -330,9 +444,9 @@ pub fn dispatch_project_m3(
         let raw_fp = sub[23..sub.len()].trim()
         let fp = if raw_fp.ends_with("/") { raw_fp[0..(raw_fp.len() - 1u64)].clone() } else { raw_fp.clone() }
         let txt = std.text.from_utf8_slice(body_bytes) catch { _ => return .Some(err_json(400u16, "invalid UTF-8", false)) }
-        let m = bloodgauge.columnar.parse_top_level_props(txt, sip_key)
-        let status = m3_prop_str(m, "status")
-        let assignee = m3_prop_str(m, "assignee")
+        let m = bloodgauge.core.parse_json_object_raw(txt, sip_key) catch { _ => return .Some(err_json(400u16, "invalid JSON", false)) }
+        let status = bloodgauge.core.raw_map_str(m, "status")
+        let assignee = bloodgauge.core.raw_map_str(m, "assignee")
         let upd = bloodgauge.errors.update_issue_status(st.root_dir, fp, status, assignee) catch {
             bloodgauge.errors.IssueError.BadInput { msg } => return .Some(err_json(400u16, msg, false)),
             bloodgauge.errors.IssueError.NotFound { msg } => return .Some(err_json(404u16, msg, false)),
@@ -343,8 +457,11 @@ pub fn dispatch_project_m3(
     }
     if method == http.Method.Post && (sub == "/error_tracking/symbol_sets/bulk_check_upload" || sub == "/error_tracking/symbol_sets/bulk_check_upload/") {
         let txt = std.text.from_utf8_slice(body_bytes) catch { _ => return .Some(err_json(400u16, "invalid UTF-8", false)) }
-        let m = bloodgauge.columnar.parse_top_level_props(txt, sip_key)
-        let ids_raw = m.get_cloned_str("chunk_ids") ?? "[]"
+        let m = bloodgauge.core.parse_json_object_raw(txt, sip_key) catch { _ => return .Some(err_json(400u16, "invalid JSON", false)) }
+        let ids_raw = match m.get_cloned_str("chunk_ids") {
+            .Some(v) => v,
+            .None => return .Some(err_json(400u16, "missing chunk_ids", false)),
+        }
         let ids = std.json.decode<Vec<str>>(ids_raw) catch { _ => return .Some(err_json(400u16, "invalid chunk_ids", false)) }
         let missing = Vec.new<str>()
         for cid in ids {
@@ -356,8 +473,8 @@ pub fn dispatch_project_m3(
     }
     if method == http.Method.Post && (sub == "/error_tracking/symbol_sets/upload" || sub == "/error_tracking/symbol_sets/upload/") {
         let txt = std.text.from_utf8_slice(body_bytes) catch { _ => return .Some(err_json(400u16, "invalid UTF-8", false)) }
-        let m = bloodgauge.columnar.parse_top_level_props(txt, sip_key)
-        let cid = m3_prop_str(m, "chunk_id")
+        let m = bloodgauge.core.parse_json_object_raw(txt, sip_key) catch { _ => return .Some(err_json(400u16, "invalid JSON", false)) }
+        let cid = bloodgauge.core.raw_map_str(m, "chunk_id")
         let sm_json = match m.get_cloned_str("sourcemap") {
             .Some(v) => v,
             .None => return .Some(err_json(400u16, "missing sourcemap field", false)),

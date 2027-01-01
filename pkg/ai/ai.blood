@@ -44,9 +44,15 @@ pub fn save_overrides(store_root: str, overrides: Vec<ModelPrice>) needs { std.s
     let path = std.path.join(store_root, "ai_pricing.json")
     let tmp = "${path}.tmp"
     let data = std.json.encode(overrides)
-    let _ = std.sys.Fs.write(tmp, std.bytes.of_str(data)) catch {
+    let _ = std.sys.Fs.remove(tmp) catch { _ => () }
+    let fd = std.sys.Fs.open(tmp, std.sys.OpenHow.ReadWriteCreate) catch {
         e => fail AiError.Io { msg: "${e}" }
     }
+    let _ = std.sys.Fs.write_at(fd, 0u64, std.bytes.of_str(data).view_of()) catch {
+        e => { let _ = try std.sys.Fs.close(move fd); fail AiError.Io { msg: "${e}" } }
+    }
+    let _ = std.sys.Fs.sync(fd, std.os.SyncMode.Ordered) catch { _ => () }
+    let _ = try std.sys.Fs.close(move fd)
     let _ = std.sys.Fs.rename(tmp, path) catch {
         e => fail AiError.Io { msg: "${e}" }
     }
