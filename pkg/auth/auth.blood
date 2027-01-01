@@ -224,6 +224,26 @@ pub fn AuthRegistry.authorize(r: AuthRegistry, token: str, required_scope: str, 
     ok
 }
 
+/// Check if token is valid for this registry (true in loopback mode, or matches admin_token or any active hashed API key).
+pub fn AuthRegistry.is_valid_token(r: AuthRegistry, token: str) -> bool {
+    if r.admin_token.trim().is_empty() && r.api_keys.is_empty() {
+        return true
+    }
+    let t = token.trim()
+    if t.is_empty() { return false }
+    if !r.admin_token.trim().is_empty() && ct_eq(r.admin_token, t) {
+        return true
+    }
+    let provided_hash = hash_token(t)
+    let ok = false
+    for i in 0..r.api_keys.len() {
+        if ct_eq(r.api_keys[i].token_hash, provided_hash) {
+            ok = true
+        }
+    }
+    ok
+}
+
 /// Check if token is the root admin token (or loopback mode with no admin_token).
 pub fn AuthRegistry.is_admin(r: AuthRegistry, token: str) -> bool {
     if r.admin_token.trim().is_empty() {

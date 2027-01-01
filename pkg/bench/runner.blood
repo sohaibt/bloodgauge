@@ -22,6 +22,12 @@ priv fn lcg_next(mut state: u64) -> u64 {
 
 /// Benchmark the Bloodgauge v2 columnar storage engine with realistic SaaS PostHog events.
 pub fn run_benchmark(data_dir: str, events: u64, users: u64, seed: u64) -> BenchReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodgauge.columnar.ColError, bloodgauge.core.GaugeError } {
+    run_benchmark_for_project(data_dir, "bench", events, users, seed)?
+}
+
+/// Seed realistic SaaS PostHog events into `project_id`.
+/// When seeding `"default"` (used by `bloodgauge demo`), includes a small set of `$$ai_generation` events inside the `events` count.
+pub fn run_benchmark_for_project(data_dir: str, project_id: str, events: u64, users: u64, seed: u64) -> BenchReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodgauge.columnar.ColError, bloodgauge.core.GaugeError } {
     let sip_key = std.crypto.SipKey.random() catch { _ => std.crypto.SipKey.from_bytes([7u8; 16]) }
     let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
     let day_ms = 86400i64 * 1000i64
@@ -37,13 +43,16 @@ pub fn run_benchmark(data_dir: str, events: u64, users: u64, seed: u64) -> Bench
     let rng = if seed == 0u64 { 1u64 } else { seed }
 
     let cfg = bloodgauge.columnar.StoreConfig.defaults()
-    let store = bloodgauge.columnar.ProjectStore.open(data_dir, "bench", cfg, now_ms, sip_key)?
+    let store = bloodgauge.columnar.ProjectStore.open(data_dir, project_id, cfg, now_ms, sip_key)?
     let batch_size = 1000u64
     let batch = Vec.with_capacity<bloodgauge.columnar.RawEvent>(batch_size)
+    let ai_models = ["gpt-4o", "gpt-4o-mini", "claude-3-5-sonnet"]
+    let ai_count = if project_id == "default" && events >= 20u64 { 10u64 } else { 0u64 }
+    let base_events = events - ai_count
 
     let t0 = std.sys.Clock.now()
     let emitted = 0u64
-    while emitted < events {
+    while emitted < base_events {
         let r = lcg_next(mut rng)
         let uidx = r % users
         let did = "user_${uidx}"
@@ -69,6 +78,31 @@ pub fn run_benchmark(data_dir: str, events: u64, users: u64, seed: u64) -> Bench
             set_once_json: "{}",
         })
         emitted += 1u64
+        if batch.len() >= batch_size {
+            let _ = store.ingest_batch(batch.view_of(), now_ms, false)?
+            batch.clear()
+        }
+    }
+    let ai_i = 0u64
+    while ai_i < ai_count {
+        let model = ai_models[ai_i % 3u64].clone()
+        let prov = if model.starts_with("claude") { "anthropic" } else { "openai" }
+        let in_tok = 400u64 + (ai_i * 120u64)
+        let out_tok = 150u64 + (ai_i * 45u64)
+        let lat_ms = 320u64 + (ai_i * 35u64)
+        let ts_ms = base_day_ms - ((ai_i % 7u64).to_i64() * day_ms) + ((ai_i * 1800u64).to_i64() * 1000i64)
+        batch.push(bloodgauge.columnar.RawEvent {
+            event_uuid: "ev_${seed}_ai_${ai_i}",
+            event_name: "$$ai_generation",
+            distinct_id: "user_${ai_i % users}",
+            anon_distinct_id: "",
+            ts_ms: ts_ms,
+            props_json: "{\"$$ai_model\":\"${model}\",\"$$ai_provider\":\"${prov}\",\"$$ai_input_tokens\":${in_tok},\"$$ai_output_tokens\":${out_tok},\"$$ai_latency\":${lat_ms},\"$$ai_trace_id\":\"trace_${seed}_${ai_i}\"}",
+            set_json: "{}",
+            set_once_json: "{}",
+        })
+        emitted += 1u64
+        ai_i += 1u64
         if batch.len() >= batch_size {
             let _ = store.ingest_batch(batch.view_of(), now_ms, false)?
             batch.clear()

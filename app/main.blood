@@ -100,9 +100,28 @@ pub fn main() -> u8 {
                 }
             }
             let t0 = std.sys.Clock.wall().ns / 1_000_000i64
-            let _ = bloodgauge.bench.run_benchmark(data_dir, events, 20_000u64, 42u64) catch {
+            let _ = bloodgauge.bench.run_benchmark_for_project(data_dir, "default", events, 20_000u64, 42u64) catch {
                 _ => { std.sys.Stdio.eprintln("bloodgauge demo seed failed"); return 1u8 }
             }
+            let demo_now = std.sys.Clock.wall().ns / 1_000_000i64
+            let sample_flags = Vec.new<bloodgauge.flags.FlagDef>()
+            sample_flags.push(bloodgauge.flags.FlagDef {
+                key: "new_checkout",
+                active: true,
+                rollout_percentage: 50u64,
+                filters: [bloodgauge.flags.PropertyFilter { key: "plan", op: "exact", value: "pro" }],
+                variants: [],
+                payload_json: .None,
+                cohort_id: .None,
+                group_type: .None,
+                depends_on: [],
+                ensure_experience_continuity: .None,
+                evaluation_runtime: .None,
+                evaluation_contexts: [],
+                bucketing_identifier: .None,
+                updated_at_ms: demo_now,
+            })
+            let _ = bloodgauge.flags.save_project_flags(data_dir, "default", sample_flags.view_of()) catch { _ => () }
             let t1 = std.sys.Clock.wall().ns / 1_000_000i64
             let _ = try std.sys.Stdio.write_out(std.bytes.of_str("bloodgauge demo seeded ${events} events into ${data_dir} in ${t1 - t0} ms\n").view_of())
             if no_serve { return 0u8 }

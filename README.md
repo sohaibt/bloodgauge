@@ -4,7 +4,7 @@ Single-binary, zero-external-database product analytics, feature flags, experime
 
 ## Highlights
 
-- **Single binary, zero runtime dependencies:** `1.24 MB` uncompressed (`0.74 MB` gzipped) built with `--opt z --lto full` on Apple Clang.
+- **Single binary, zero runtime dependencies:** `1.26 MB` uncompressed (`0.74 MB` gzipped) built with `--opt z --lto full` on Apple Clang.
 - **Custom columnar storage engine (no SQLite):** CRC32-framed WAL with crash recovery, zstd-compressed per-property dictionary-encoded `.bgpart` partitions, 256 KB `k=12` Bloom filters, Roaring bitmaps, union-find person merges, and physical GDPR right-to-erasure scrubbing across partitions, WAL, replays, heatmaps, and errors.
 - **Vectorized HogQL & Product Analytics:** `TrendsQuery` (with period-over-period comparison), exact `FunnelsQuery`, `RetentionQuery`, dynamic/static cohorts, `FROM sessions`, `HAVING`, and CSV/NDJSON export.
 - **Full Product Suite:** SHA-1 PostHog-parity feature flags (multivariate variants, regex, dependencies, continuity, evaluation contexts, `local_evaluation`), experiments (holdout groups, backing flag sync, Bayesian posterior win probability, Welch's t-test, delta-method ratio variance), surveys (targeting, cross-device dismissal, response limits), session replays, heatmaps, error tracking with VLQ source map resolution, AI `$ai_generation` cost tracking, and append-only fsynced audit logs.
@@ -14,8 +14,8 @@ Single-binary, zero-external-database product analytics, feature flags, experime
 
 | Metric | Measured Value |
 | --- | --- |
-| Release binary (uncompressed) | `1,300,551` bytes (`1.24 MB`) |
-| Release binary (gzipped) | `773,146` bytes (`0.74 MB`) |
+| Release binary (uncompressed) | `1,317,079` bytes (`1.26 MB`) |
+| Release binary (gzipped) | `779,021` bytes (`0.74 MB`) |
 | 1,000,000-event ingest (`bloodgauge bench`) | `362,904 events/sec` (`2.76 s`) |
 | 1,000,000-event disk footprint | `25.22 MB` (`26.45 bytes/event`) |
 | 10-query HogQL suite (1M events, exact) | `31.59 ms` total (`0.009 ms` count) |

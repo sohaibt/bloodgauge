@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "build/bloodgauge")
@@ -158,9 +159,17 @@ def main():
             assert st == 200
             flags_map[fd["key"]] = fd
 
-        # Verify PostHog local_evaluation endpoint JSON shape
-        st, le = req(f"{base}/api/feature_flag/local_evaluation?token={phc}")
+        # Verify PostHog local_evaluation and /flags/definitions endpoints require valid Bearer auth and return expected shape
+        st, le = req(f"{base}/api/feature_flag/local_evaluation?token={phc}", headers=ah)
         assert st == 200 and "flags" in le and "group_type_mapping" in le and "cohorts" in le and len(le["flags"]) == 10
+        st, fd_defs = req(f"{base}/flags/definitions?token={phc}&send_cohorts&v=2", headers=ah)
+        assert st == 200 and "flags" in fd_defs and "group_type_mapping" in fd_defs and "cohorts" in fd_defs and len(fd_defs["flags"]) == 10
+        unauth_status = None
+        try:
+            urllib.request.urlopen(urllib.request.Request(f"{base}/flags/definitions?token={phc}&send_cohorts&v=2"), timeout=5)
+        except urllib.error.HTTPError as e:
+            unauth_status = e.code
+        assert unauth_status == 401, f"expected 401 on /flags/definitions without Bearer auth, got {unauth_status}"
 
         rng = random.Random(42)
         plans = ["free", "pro", "enterprise"]

@@ -186,7 +186,36 @@ def main():
             d_res = subprocess.run([BIN, "demo", "--data", demo_dir, "--events", "300000", "--no-serve"], text=True, capture_output=True, timeout=30)
             elapsed = time.monotonic() - t0
             assert d_res.returncode == 0, f"demo failed: {d_res.stderr}"
-            print(f"DEMO 300k: seeded in {elapsed:.2f}s ({d_res.stdout.strip()})")
+            ask_res = subprocess.run(
+                [BIN, "ask", "SELECT count() FROM events", "--data", demo_dir, "--project", "default", "--format", "json"],
+                text=True, capture_output=True, timeout=15,
+            )
+            assert ask_res.returncode == 0, f"ask on demo default failed: {ask_res.stderr}"
+            ask_json = json.loads(ask_res.stdout)
+            demo_count = int(ask_json["results"][0][0])
+            assert demo_count == 300000, f"expected 300000 events in default after demo, got {demo_count}"
+            demo_port = free_port()
+            d_srv = subprocess.Popen(
+                [BIN, "serve", "--host", "127.0.0.1", "--port", str(demo_port), "--data", demo_dir, "--rate-limit", "100000"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                dbase = f"http://127.0.0.1:{demo_port}"
+                for _ in range(50):
+                    try:
+                        urllib.request.urlopen(f"{dbase}/health", timeout=1)
+                        break
+                    except Exception:
+                        time.sleep(0.05)
+                st_fl, fl_raw = req(f"{dbase}/api/projects/default/feature_flags/", "GET")
+                assert st_fl == 200 and len(json.loads(fl_raw)) >= 1, f"expected sample flag in default demo: {st_fl} {fl_raw}"
+                st_ai, ai_raw = req(f"{dbase}/api/projects/default/ai/overview", "GET")
+                ai_ov = json.loads(ai_raw)
+                assert st_ai == 200 and ai_ov.get("generations", 0) > 0 and ai_ov.get("total_cost_usd", 0) > 0, f"expected AI overview data in demo: {st_ai} {ai_raw}"
+            finally:
+                d_srv.terminate()
+                d_srv.wait(timeout=5)
+            print(f"DEMO 300k: seeded in {elapsed:.2f}s into default (count={demo_count}, flags>=1, ai_gens={ai_ov['generations']})")
         finally:
             shutil.rmtree(demo_dir, ignore_errors=True)
 

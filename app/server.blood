@@ -419,16 +419,18 @@ priv fn dispatch(mut h: GaugeHandler, req: http.WireRequest, body_bytes: [u8], r
         return handle_flags_eval(mut h, req, body_bytes, rx, query, path.starts_with("/decide"))
     }
 
-    if method == http.Method.Get && (path == "/api/feature_flag/local_evaluation" || path == "/api/feature_flag/local_evaluation/") {
+    if method == http.Method.Get && (path == "/api/feature_flag/local_evaluation" || path == "/api/feature_flag/local_evaluation/" || path == "/flags/definitions" || path == "/flags/definitions/") {
+        let bearer = extract_auth_token(req, rx)
         let token = query_param(query, "token") ?? ""
         if token.is_empty() {
-            if http.header_str_opt(req, rx, "authorization") is .Some(auth) {
-                token = bloodgauge.core.extract_bearer_token(auth) ?? ""
-            }
+            token = bearer.clone()
         }
         let proj = match h.auth.resolve_project_by_token(token) {
             .Some(p) => p,
             .None => return err_json(401u16, "invalid or missing token", true),
+        }
+        if !h.auth.authorize(bearer, "flags:read", proj.id) {
+            return err_json(401u16, "unauthorized", true)
         }
         let flags = bloodgauge.flags.load_project_flags(h.cfg.data_dir, proj.id)
         return json_resp(200u16, bloodgauge.flags.to_posthog_local_eval_json(flags.view_of()), true)
@@ -459,7 +461,7 @@ priv fn dispatch(mut h: GaugeHandler, req: http.WireRequest, body_bytes: [u8], r
 
     if method == http.Method.Post && (path == "/mcp" || path == "/mcp/") {
         let tok = extract_auth_token(req, rx)
-        if !h.auth.authorize(tok, "events:read", "default") && !h.auth.authorize(tok, "flags:read", "default") && !h.auth.authorize(tok, "query:read", "default") && !h.auth.authorize(tok, "flags:write", "default") && !h.auth.authorize(tok, "alerts:write", "default") && !h.auth.authorize(tok, "persons:write", "default") && !h.auth.authorize(tok, "admin:*", "default") {
+        if !h.auth.is_valid_token(tok) {
             return err_json(401u16, "unauthorized", false)
         }
         let txt = std.text.from_utf8_slice(body_bytes) catch { _ => return err_json(400u16, "invalid UTF-8", false) }

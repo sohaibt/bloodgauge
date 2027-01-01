@@ -118,6 +118,28 @@ def main():
         }, fwh)
         assert st == 200 and fw_xp["result"]["isError"] is True, f"cross-project access must be denied: {fw_xp}"
 
+        # 3c. Key scoped exclusively to non-default project "staging" succeeds on "staging" and is denied on "default"
+        st, _ = http_req(f"{base}/api/v1/projects", {
+            "id": "staging", "name": "Staging", "env": "staging", "token": "phc_staging_mcp_test",
+        }, ah)
+        assert st == 200, f"failed to create staging project: {st}"
+        st, _ = http_req(f"{base}/api/v1/api-keys", {
+            "id": "stg_mcp", "name": "StagingOnly", "token": "phx_stg_mcp_key",
+            "scopes": ["flags:read", "flags:write", "events:read"], "projects": ["staging"],
+        }, ah)
+        assert st == 200, f"failed to create staging API key: {st}"
+        stgh = {"Authorization": "Bearer phx_stg_mcp_key"}
+        st, stg_ok = http_req(f"{base}/mcp", {
+            "jsonrpc": "2.0", "id": 35, "method": "tools/call",
+            "params": {"name": "upsert_flag", "arguments": {"project_id": "staging", "key": "stg_flag", "active": True}},
+        }, stgh)
+        assert st == 200 and stg_ok["result"]["isError"] is False, f"staging key should allow staging: {stg_ok}"
+        st, stg_def = http_req(f"{base}/mcp", {
+            "jsonrpc": "2.0", "id": 36, "method": "tools/call",
+            "params": {"name": "list_flags", "arguments": {"project_id": "default"}},
+        }, stgh)
+        assert st == 200 and stg_def["result"]["isError"] is True, f"staging key must be denied on default: {stg_def}"
+
         # 4. Admin key can run write tool
         st, w_ok = http_req(f"{base}/mcp", {
             "jsonrpc": "2.0", "id": 4, "method": "tools/call",
