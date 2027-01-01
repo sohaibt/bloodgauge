@@ -401,6 +401,194 @@ priv fn dispatch(mut h: GaugeHandler, req: http.WireRequest, body_bytes: [u8], r
         return r.with_header("Set-Cookie", "bg_session=${h.cfg.admin_token}; HttpOnly; SameSite=Lax; Path=/")
     }
 
+    // Project-scoped PostHog-compatible Query & Data REST API (/api/projects/:id/...)
+    if path.starts_with("/api/projects/") {
+        let rest = path[14..path.len()].clone()
+        let slash = rest.find("/") catch { _ => rest.len() }
+        let proj_id = bloodgauge.core.url_decode(rest[0..slash].clone())
+        let sub = if slash < rest.len() { rest[slash..rest.len()].clone() } else { "/" }
+        if !bloodgauge.auth.is_valid_project_id(proj_id) {
+            return err_json(400u16, "invalid project id", false)
+        }
+        if !h.auth.has_project(proj_id) {
+            return err_json(404u16, "project not found", false)
+        }
+        let tok = extract_auth_token(req, rx)
+        let req_scope = if sub.starts_with("/query") {
+            "query:read"
+        } else if method == http.Method.Get {
+            "events:read"
+        } else if method == http.Method.Delete && sub.starts_with("/persons/") {
+            "persons:write"
+        } else {
+            "admin:*"
+        }
+        if !h.auth.authorize(tok, req_scope, proj_id) {
+            return err_json(401u16, "unauthorized", false)
+        }
+        let tnow = now_ms()
+        let st = get_or_open_store(mut h, proj_id, tnow) catch { _ => return err_json(500u16, "storage error", false) }
+
+        if method == http.Method.Post && (sub == "/query" || sub == "/query/") {
+            let txt = std.text.from_utf8_slice(body_bytes) catch { _ => { put_store(mut h, proj_id, move st); return err_json(400u16, "invalid UTF-8", false) } }
+            let m = bloodgauge.core.parse_json_object_raw(txt, h.sip_key) catch { _ => { put_store(mut h, proj_id, move st); return err_json(400u16, "invalid query JSON", false) } }
+            let q_raw = m.get_cloned("query") ?? txt
+            let qm = bloodgauge.core.parse_json_object_raw(q_raw, h.sip_key) catch { _ => { put_store(mut h, proj_id, move st); return err_json(400u16, "invalid inner query object", false) } }
+            let kind = bloodgauge.core.raw_map_str(qm, "kind")
+            if kind == "TrendsQuery" {
+                let req_obj = std.json.decode<bloodgauge.insights.TrendsRequest>(q_raw) catch { _ => { put_store(mut h, proj_id, move st); return err_json(400u16, "invalid TrendsQuery JSON", false) } }
+                let res = try bloodgauge.insights.run_trends(st, req_obj, tnow)
+                put_store(mut h, proj_id, move st)
+                return match res {
+                    .Ok(r) => json_resp(200u16, std.json.encode(r), false),
+                    .Err(bloodgauge.insights.InsightError.BadInput { msg }) => err_json(400u16, msg, false),
+                    .Err(_) => err_json(500u16, "trends error", false),
+                }
+            }
+            if kind == "FunnelsQuery" {
+                let req_obj = std.json.decode<bloodgauge.insights.FunnelsRequest>(q_raw) catch { _ => { put_store(mut h, proj_id, move st); return err_json(400u16, "invalid FunnelsQuery JSON", false) } }
+                let res = try bloodgauge.insights.run_funnel(st, req_obj, tnow)
+                put_store(mut h, proj_id, move st)
+                return match res {
+                    .Ok(r) => json_resp(200u16, std.json.encode(r), false),
+                    .Err(bloodgauge.insights.InsightError.BadInput { msg }) => err_json(400u16, msg, false),
+                    .Err(_) => err_json(500u16, "funnel error", false),
+                }
+            }
+            if kind == "RetentionQuery" {
+                let req_obj = std.json.decode<bloodgauge.insights.RetentionRequest>(q_raw) catch { _ => { put_store(mut h, proj_id, move st); return err_json(400u16, "invalid RetentionQuery JSON", false) } }
+                let res = bloodgauge.insights.run_retention(st, req_obj, tnow)
+                put_store(mut h, proj_id, move st)
+                return json_resp(200u16, std.json.encode(res), false)
+            }
+            let sql_text = bloodgauge.core.raw_map_str(qm, "query")
+            if sql_text.is_empty() {
+                sql_text = bloodgauge.core.raw_map_str(m, "sql")
+            }
+            if sql_text.is_empty() {
+                put_store(mut h, proj_id, move st)
+                return err_json(400u16, "missing query SQL", false)
+            }
+            let params = std.SecureMap.with_key<str, bloodgauge.hogql.Val>(h.sip_key)
+            let p_raw = bloodgauge.core.raw_map_obj(qm, "values")
+            if p_raw != "{}" {
+                if (try bloodgauge.core.parse_json_object_raw(p_raw, h.sip_key)) is .Ok(pm) {
+                    let _ = pm.for_each { k, rv =>
+                        let s = bloodgauge.columnar.unquote_prop_value(rv)
+                        params.insert(k.clone(), bloodgauge.hogql.Val.Str { val: s })
+                    }
+                }
+            }
+            let res = try bloodgauge.hogql.run_hogql(st, sql_text, params, tnow)
+            put_store(mut h, proj_id, move st)
+            return match res {
+                .Ok(r) => {
+                    let fmt = (query_param(query, "format") ?? "json").lower()
+                    if fmt == "csv" {
+                        add_sec_headers(http.Response.text(200u16, bloodgauge.hogql.format_query_csv(r)).with_content_type("text/csv; charset=utf-8"))
+                    } else {
+                        json_resp(200u16, bloodgauge.hogql.format_query_json(r), false)
+                    }
+                },
+                .Err(bloodgauge.hogql.SqlError.Syntax { msg }) => err_json(400u16, msg, false),
+                .Err(bloodgauge.hogql.SqlError.Semantic { msg }) => err_json(400u16, msg, false),
+                .Err(_) => err_json(500u16, "query execution error", false),
+            }
+        }
+        if method == http.Method.Get && (sub == "/events" || sub == "/events/") {
+            let ev = query_param(query, "event_name") ?? ""
+            let pid = std.num.parse_u64(query_param(query, "person_id") ?? "0") catch { _ => 0u64 }
+            let lim = std.num.parse_u64(query_param(query, "limit") ?? "50") catch { _ => 50u64 }
+            let rows_res = try st.query_recent_events(ev, pid, lim)
+            put_store(mut h, proj_id, move st)
+            let rows = match rows_res { .Ok(r) => r, .Err(_) => return err_json(500u16, "query error", false) }
+            return json_resp(200u16, std.json.encode(rows), false)
+        }
+        if method == http.Method.Get && (sub == "/persons" || sub == "/persons/") {
+            let lim = std.num.parse_u64(query_param(query, "limit") ?? "50") catch { _ => 50u64 }
+            let rows = st.people.list_persons(lim)
+            put_store(mut h, proj_id, move st)
+            return json_resp(200u16, std.json.encode(rows), false)
+        }
+        if method == http.Method.Delete && sub.starts_with("/persons/") {
+            let raw_pid = sub[9..sub.len()].trim()
+            let clean_pid = if raw_pid.ends_with("/") { raw_pid[0..(raw_pid.len() - 1u64)].clone() } else { raw_pid.clone() }
+            let pid = std.num.parse_u64(clean_pid) catch { _ => { put_store(mut h, proj_id, move st); return err_json(400u16, "invalid person_id", false) } }
+            let canon_res = try st.tombstone_person(pid, tnow)
+            let do_compact = (query_param(query, "compact") ?? "false").lower() == "true"
+            let comp_scrubbed = 0u64
+            if do_compact {
+                if (try st.compact_tombstones(tnow)) is .Ok(cr) {
+                    comp_scrubbed = cr.rows_scrubbed + cr.mem_rows_scrubbed
+                }
+            }
+            put_store(mut h, proj_id, move st)
+            let canon = match canon_res { .Ok(c) => c, .Err(_) => return err_json(500u16, "tombstone error", false) }
+            return json_resp(200u16, "{\"tombstoned\":true,\"person_id\":${canon},\"compacted\":${if do_compact { "true" } else { "false" }},\"rows_scrubbed\":${comp_scrubbed}}", false)
+        }
+        if method == http.Method.Post && (sub == "/compact" || sub == "/compact/") {
+            let res = try st.compact_tombstones(tnow)
+            put_store(mut h, proj_id, move st)
+            return match res {
+                .Ok(cr) => json_resp(200u16, std.json.encode(cr), false),
+                .Err(_) => err_json(500u16, "compaction error", false),
+            }
+        }
+        if method == http.Method.Get && (sub == "/event_definitions" || sub == "/event_definitions/") {
+            let defs = bloodgauge.insights.list_event_definitions(st)
+            put_store(mut h, proj_id, move st)
+            return json_resp(200u16, std.json.encode(defs), false)
+        }
+        if method == http.Method.Get && (sub == "/property_definitions" || sub == "/property_definitions/") {
+            let defs = bloodgauge.insights.list_property_definitions(st)
+            put_store(mut h, proj_id, move st)
+            return json_resp(200u16, std.json.encode(defs), false)
+        }
+        if method == http.Method.Get && (sub == "/cohorts" || sub == "/cohorts/") {
+            let cs = bloodgauge.insights.load_cohorts(st)
+            put_store(mut h, proj_id, move st)
+            return json_resp(200u16, std.json.encode(cs), false)
+        }
+        if method == http.Method.Post && (sub == "/cohorts" || sub == "/cohorts/") {
+            let txt = std.text.from_utf8_slice(body_bytes) catch { _ => { put_store(mut h, proj_id, move st); return err_json(400u16, "invalid UTF-8", false) } }
+            let c_obj = std.json.decode<bloodgauge.insights.Cohort>(txt) catch { _ => { put_store(mut h, proj_id, move st); return err_json(400u16, "invalid cohort JSON", false) } }
+            let cs = bloodgauge.insights.load_cohorts(st)
+            cs.push(c_obj.clone())
+            let _ = try bloodgauge.insights.save_cohorts(st, cs.view_of())
+            put_store(mut h, proj_id, move st)
+            return json_resp(200u16, std.json.encode(c_obj), false)
+        }
+        if method == http.Method.Delete && sub.starts_with("/cohorts/") {
+            let raw_id = sub[9..sub.len()].trim()
+            let cid = if raw_id.ends_with("/") { raw_id[0..(raw_id.len() - 1u64)].clone() } else { raw_id.clone() }
+            let cs = bloodgauge.insights.load_cohorts(st)
+            let next = Vec.new<bloodgauge.insights.Cohort>()
+            let deleted = false
+            for c in cs {
+                if c.id == cid { deleted = true } else { next.push(c.clone()) }
+            }
+            let _ = try bloodgauge.insights.save_cohorts(st, next.view_of())
+            put_store(mut h, proj_id, move st)
+            return json_resp(200u16, "{\"deleted\":${if deleted { "true" } else { "false" }}}", false)
+        }
+        if method == http.Method.Get && (sub == "/groups" || sub == "/groups/") {
+            let gs = bloodgauge.insights.load_groups(st)
+            put_store(mut h, proj_id, move st)
+            return json_resp(200u16, std.json.encode(gs), false)
+        }
+        if method == http.Method.Post && (sub == "/groups" || sub == "/groups/") {
+            let txt = std.text.from_utf8_slice(body_bytes) catch { _ => { put_store(mut h, proj_id, move st); return err_json(400u16, "invalid UTF-8", false) } }
+            let g_obj = std.json.decode<bloodgauge.insights.GroupRecord>(txt) catch { _ => { put_store(mut h, proj_id, move st); return err_json(400u16, "invalid group JSON", false) } }
+            let gs = bloodgauge.insights.load_groups(st)
+            gs.push(g_obj.clone())
+            let _ = try bloodgauge.insights.save_groups(st, gs.view_of())
+            put_store(mut h, proj_id, move st)
+            return json_resp(200u16, std.json.encode(g_obj), false)
+        }
+        put_store(mut h, proj_id, move st)
+        return err_json(404u16, "not found", false)
+    }
+
     // Admin API auth gate (scoped Personal API Keys + admin_token, no wildcard CORS)
     if path.starts_with("/api/v1/") {
         let proj_id = query_param(query, "project") ?? bloodgauge.auth.DEFAULT_PROJECT_ID

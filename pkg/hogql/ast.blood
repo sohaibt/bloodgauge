@@ -1,0 +1,499 @@
+namespace bloodgauge.hogql
+
+/// Typed expression AST stored in a flat arena (index-based for clean ownership).
+pub enum Expr {
+    Null
+    Bool { val: bool }
+    Int { val: i64 }
+    Float { val: f64 }
+    Str { val: str }
+    Star
+    Param { name: str }
+    Ident { name: str }
+    Prop { is_person: bool, key: str }
+    Unary { op: str, arg: u64 }
+    Binary { op: str, left: u64, right: u64 }
+    Call { name: str, distinct: bool, args: Vec<u64> }
+    InList { expr: u64, negated: bool, items: Vec<u64> }
+    InCohort { expr: u64, negated: bool, cohort_ref: str }
+    IsNull { expr: u64, negated: bool }
+    Between { expr: u64, negated: bool, lo: u64, hi: u64 }
+}
+
+pub struct SelectItem {
+    pub expr: u64
+    pub alias: str
+}
+
+pub struct OrderItem {
+    pub expr: u64
+    pub desc: bool
+}
+
+pub struct CteDef {
+    pub name: str
+    pub query: SelectStmt
+}
+
+pub struct SelectStmt {
+    pub ctes: Vec<CteDef>
+    pub distinct: bool
+    pub items: Vec<SelectItem>
+    pub from_table: str
+    pub from_subquery: Option<Box<SelectStmt>>
+    pub where_expr: Option<u64>
+    pub group_by: Vec<u64>
+    pub having_expr: Option<u64>
+    pub order_by: Vec<OrderItem>
+    pub limit: Option<u64>
+    pub offset: u64
+}
+
+pub struct ParsedQuery {
+    pub exprs: Vec<Expr>
+    pub root: SelectStmt
+}
+
+priv struct Parser {
+    pub toks: Vec<Token>
+    pub pos: u64
+    pub exprs: Vec<Expr>
+}
+
+priv fn Parser.cur(p: Parser) -> Token {
+    if p.pos < p.toks.len() { p.toks[p.pos].clone() } else { Token { kind: TokKind.Eof, text: "", pos: 0u64 } }
+}
+
+priv fn Parser.advance(mut p: Parser) -> Token {
+    let t = p.cur()
+    if p.pos < p.toks.len() { p.pos += 1u64 }
+    t
+}
+
+priv fn Parser.add_expr(mut p: Parser, move e: Expr) -> u64 {
+    let id = p.exprs.len()
+    p.exprs.push(move e)
+    id
+}
+
+priv fn Parser.is_kw(p: Parser, kw: str) -> bool {
+    let t = p.cur()
+    t.kind == TokKind.Ident && t.text.lower() == kw.lower()
+}
+
+priv fn Parser.eat_kw(mut p: Parser, kw: str) -> bool {
+    if p.is_kw(kw) {
+        let _ = p.advance()
+        true
+    } else {
+        false
+    }
+}
+
+priv fn Parser.eat_kind(mut p: Parser, k: TokKind) -> bool {
+    if p.cur().kind == k {
+        let _ = p.advance()
+        true
+    } else {
+        false
+    }
+}
+
+priv fn Parser.expect_kind(mut p: Parser, k: TokKind, msg: str) fails { SqlError } {
+    if !p.eat_kind(k) {
+        fail SqlError.Syntax { msg: msg.clone() }
+    }
+}
+
+priv fn parse_expr(mut p: Parser) -> u64 fails { SqlError } {
+    parse_or(mut p)?
+}
+
+priv fn parse_or(mut p: Parser) -> u64 fails { SqlError } {
+    let left = parse_and(mut p)?
+    while p.eat_kw("or") {
+        let right = parse_and(mut p)?
+        left = p.add_expr(Expr.Binary { op: "or", left: left, right: right })
+    }
+    left
+}
+
+priv fn parse_and(mut p: Parser) -> u64 fails { SqlError } {
+    let left = parse_not(mut p)?
+    while p.eat_kw("and") {
+        let right = parse_not(mut p)?
+        left = p.add_expr(Expr.Binary { op: "and", left: left, right: right })
+    }
+    left
+}
+
+priv fn parse_not(mut p: Parser) -> u64 fails { SqlError } {
+    if p.eat_kw("not") {
+        let arg = parse_not(mut p)?
+        return p.add_expr(Expr.Unary { op: "not", arg: arg })
+    }
+    parse_cmp(mut p)?
+}
+
+priv fn parse_cmp(mut p: Parser) -> u64 fails { SqlError } {
+    let left = parse_add(mut p)?
+    let negated = false
+    if p.eat_kw("is") {
+        let neg = p.eat_kw("not")
+        if !p.eat_kw("null") {
+            fail SqlError.Syntax { msg: "expected NULL after IS" }
+        }
+        return p.add_expr(Expr.IsNull { expr: left, negated: neg })
+    }
+    if p.eat_kw("not") {
+        negated = true
+    }
+    if p.eat_kw("in") {
+        if p.eat_kw("cohort") {
+            let ct = p.advance()
+            let cref = if ct.kind == TokKind.Str || ct.kind == TokKind.Ident || ct.kind == TokKind.Int {
+                ct.text.clone()
+            } else {
+                fail SqlError.Syntax { msg: "expected cohort id or name after IN COHORT" }
+            }
+            return p.add_expr(Expr.InCohort { expr: left, negated: negated, cohort_ref: cref })
+        }
+        p.expect_kind(TokKind.LParen, "expected '(' after IN")?
+        let items = Vec.new<u64>()
+        if p.cur().kind != TokKind.RParen {
+            items.push(parse_expr(mut p)?)
+            while p.eat_kind(TokKind.Comma) {
+                items.push(parse_expr(mut p)?)
+            }
+        }
+        p.expect_kind(TokKind.RParen, "expected ')' after IN list")?
+        return p.add_expr(Expr.InList { expr: left, negated: negated, items: items })
+    }
+    if p.eat_kw("like") {
+        let right = parse_add(mut p)?
+        let e = p.add_expr(Expr.Binary { op: "like", left: left, right: right })
+        return if negated { p.add_expr(Expr.Unary { op: "not", arg: e }) } else { e }
+    }
+    if p.eat_kw("ilike") {
+        let right = parse_add(mut p)?
+        let e = p.add_expr(Expr.Binary { op: "ilike", left: left, right: right })
+        return if negated { p.add_expr(Expr.Unary { op: "not", arg: e }) } else { e }
+    }
+    if p.eat_kw("between") {
+        let lo = parse_add(mut p)?
+        if !p.eat_kw("and") { fail SqlError.Syntax { msg: "expected AND in BETWEEN" } }
+        let hi = parse_add(mut p)?
+        return p.add_expr(Expr.Between { expr: left, negated: negated, lo: lo, hi: hi })
+    }
+    if negated {
+        fail SqlError.Syntax { msg: "unexpected NOT in comparison" }
+    }
+    let tk = p.cur().kind
+    let op = match tk {
+        TokKind.Eq => "=",
+        TokKind.Neq => "!=",
+        TokKind.Lt => "<",
+        TokKind.Lte => "<=",
+        TokKind.Gt => ">",
+        TokKind.Gte => ">=",
+        _ => return left,
+    }
+    let _ = p.advance()
+    let right = parse_add(mut p)?
+    p.add_expr(Expr.Binary { op: op, left: left, right: right })
+}
+
+priv fn parse_add(mut p: Parser) -> u64 fails { SqlError } {
+    let left = parse_mul(mut p)?
+    while true {
+        let op = match p.cur().kind {
+            TokKind.Plus => "+",
+            TokKind.Minus => "-",
+            TokKind.PipePipe => "||",
+            _ => break,
+        }
+        let _ = p.advance()
+        let right = parse_mul(mut p)?
+        left = p.add_expr(Expr.Binary { op: op, left: left, right: right })
+    }
+    left
+}
+
+priv fn parse_mul(mut p: Parser) -> u64 fails { SqlError } {
+    let left = parse_unary(mut p)?
+    while true {
+        let op = match p.cur().kind {
+            TokKind.Star => "*",
+            TokKind.Slash => "/",
+            TokKind.Percent => "%",
+            _ => break,
+        }
+        let _ = p.advance()
+        let right = parse_unary(mut p)?
+        left = p.add_expr(Expr.Binary { op: op, left: left, right: right })
+    }
+    left
+}
+
+priv fn parse_unary(mut p: Parser) -> u64 fails { SqlError } {
+    if p.eat_kind(TokKind.Minus) {
+        let arg = parse_unary(mut p)?
+        return p.add_expr(Expr.Unary { op: "-", arg: arg })
+    }
+    if p.eat_kind(TokKind.Plus) {
+        return parse_unary(mut p)?
+    }
+    parse_primary(mut p)?
+}
+
+priv fn parse_primary(mut p: Parser) -> u64 fails { SqlError } {
+    let t = p.cur()
+    if t.kind == TokKind.Star {
+        let _ = p.advance()
+        return p.add_expr(Expr.Star)
+    }
+    if t.kind == TokKind.Int {
+        let _ = p.advance()
+        let v = std.num.parse_i64(t.text) catch { _ => 0i64 }
+        return p.add_expr(Expr.Int { val: v })
+    }
+    if t.kind == TokKind.Float {
+        let _ = p.advance()
+        let v = std.num.parse_f64(t.text) catch { _ => 0.0 }
+        return p.add_expr(Expr.Float { val: v })
+    }
+    if t.kind == TokKind.Str {
+        let _ = p.advance()
+        return p.add_expr(Expr.Str { val: t.text })
+    }
+    if p.eat_kind(TokKind.LBrace) {
+        let nm = p.advance()
+        if nm.kind != TokKind.Ident {
+            fail SqlError.Syntax { msg: "expected parameter name inside {...}" }
+        }
+        p.expect_kind(TokKind.RBrace, "expected '}' after parameter name")?
+        return p.add_expr(Expr.Param { name: nm.text })
+    }
+    if p.eat_kind(TokKind.LParen) {
+        let inner = parse_expr(mut p)?
+        p.expect_kind(TokKind.RParen, "expected ')'")?
+        return inner
+    }
+    if p.eat_kw("null") {
+        return p.add_expr(Expr.Null)
+    }
+    if p.eat_kw("true") {
+        return p.add_expr(Expr.Bool { val: true })
+    }
+    if p.eat_kw("false") {
+        return p.add_expr(Expr.Bool { val: false })
+    }
+    if p.eat_kw("case") {
+        // Desugar CASE WHEN c1 THEN v1 ... ELSE d END -> multiIf(c1, v1, ..., d)
+        let args = Vec.new<u64>()
+        while p.eat_kw("when") {
+            args.push(parse_expr(mut p)?)
+            if !p.eat_kw("then") { fail SqlError.Syntax { msg: "expected THEN in CASE" } }
+            args.push(parse_expr(mut p)?)
+        }
+        if p.eat_kw("else") {
+            args.push(parse_expr(mut p)?)
+        } else {
+            args.push(p.add_expr(Expr.Null))
+        }
+        if !p.eat_kw("end") { fail SqlError.Syntax { msg: "expected END in CASE" } }
+        return p.add_expr(Expr.Call { name: "multiif", distinct: false, args: args })
+    }
+    if p.eat_kw("interval") {
+        let n_tok = p.advance()
+        let n = std.num.parse_i64(n_tok.text) catch { _ => 1i64 }
+        let unit = p.advance().text.lower()
+        let mult = if unit.starts_with("day") { 86400i64 }
+            else if unit.starts_with("hour") { 3600i64 }
+            else if unit.starts_with("minute") { 60i64 }
+            else if unit.starts_with("week") { 604800i64 }
+            else if unit.starts_with("month") { 2592000i64 }
+            else { 1i64 }
+        return p.add_expr(Expr.Int { val: n * mult })
+    }
+    if t.kind == TokKind.Ident {
+        let _ = p.advance()
+        let name = t.text
+        // Function call
+        if p.eat_kind(TokKind.LParen) {
+            let distinct = p.eat_kw("distinct")
+            let args = Vec.new<u64>()
+            if p.cur().kind != TokKind.RParen {
+                args.push(parse_expr(mut p)?)
+                while p.eat_kind(TokKind.Comma) {
+                    args.push(parse_expr(mut p)?)
+                }
+            }
+            p.expect_kind(TokKind.RParen, "expected ')' after function arguments")?
+            return p.add_expr(Expr.Call { name: name.lower(), distinct: distinct, args: args })
+        }
+        // Property bracket access: properties['foo']
+        if name.lower() == "properties" && p.eat_kind(TokKind.LBracket) {
+            let ktok = p.advance()
+            if ktok.kind != TokKind.Str {
+                fail SqlError.Syntax { msg: "expected string key inside properties[...]" }
+            }
+            p.expect_kind(TokKind.RBracket, "expected ']'")?
+            return p.add_expr(Expr.Prop { is_person: false, key: ktok.text })
+        }
+        // Dotted property/field access: properties.x or person.properties.x
+        if p.eat_kind(TokKind.Dot) {
+            let next = p.advance()
+            let nl = name.lower()
+            if nl == "properties" {
+                return p.add_expr(Expr.Prop { is_person: false, key: next.text })
+            }
+            if nl == "person" && next.text.lower() == "properties" {
+                if p.eat_kind(TokKind.Dot) {
+                    let pk = p.advance()
+                    return p.add_expr(Expr.Prop { is_person: true, key: pk.text })
+                }
+                if p.eat_kind(TokKind.LBracket) {
+                    let pk = p.advance()
+                    p.expect_kind(TokKind.RBracket, "expected ']'")?
+                    return p.add_expr(Expr.Prop { is_person: true, key: pk.text })
+                }
+            }
+            // Table-qualified column: e.event -> event
+            return p.add_expr(Expr.Ident { name: next.text })
+        }
+        return p.add_expr(Expr.Ident { name: name })
+    }
+    fail SqlError.Syntax { msg: "unexpected token in expression" }
+}
+
+priv fn is_clause_kw(p: Parser) -> bool {
+    p.is_kw("from") || p.is_kw("where") || p.is_kw("group") || p.is_kw("having")
+        || p.is_kw("order") || p.is_kw("limit") || p.is_kw("offset")
+}
+
+priv fn parse_select(mut p: Parser) -> SelectStmt fails { SqlError } {
+    let ctes = Vec.new<CteDef>()
+    if p.eat_kw("with") {
+        while true {
+            let nm = p.advance()
+            if nm.kind != TokKind.Ident {
+                fail SqlError.Syntax { msg: "expected CTE name" }
+            }
+            if !p.eat_kw("as") { fail SqlError.Syntax { msg: "expected AS after CTE name" } }
+            p.expect_kind(TokKind.LParen, "expected '(' for CTE query")?
+            let sub = parse_select(mut p)?
+            p.expect_kind(TokKind.RParen, "expected ')' after CTE query")?
+            ctes.push(CteDef { name: nm.text.lower(), query: sub })
+            if !p.eat_kind(TokKind.Comma) { break }
+        }
+    }
+    if !p.eat_kw("select") {
+        fail SqlError.Syntax { msg: "expected SELECT" }
+    }
+    let distinct = p.eat_kw("distinct")
+    let items = Vec.new<SelectItem>()
+    while true {
+        let e = parse_expr(mut p)?
+        let alias = ""
+        if p.eat_kw("as") {
+            let at = p.advance()
+            alias = at.text
+        } else if p.cur().kind == TokKind.Ident && !is_clause_kw(p) {
+            alias = p.advance().text
+        }
+        items.push(SelectItem { expr: e, alias: alias })
+        if !p.eat_kind(TokKind.Comma) { break }
+    }
+    let from_table = "events"
+    let from_sub: Option<Box<SelectStmt>> = .None
+    if p.eat_kw("from") {
+        if p.eat_kind(TokKind.LParen) {
+            let sub = parse_select(mut p)?
+            p.expect_kind(TokKind.RParen, "expected ')' after subquery")?
+            from_sub = .Some(Box.new(move sub))
+            from_table = "__subquery"
+        } else {
+            let ft = p.advance()
+            if ft.kind != TokKind.Ident {
+                fail SqlError.Syntax { msg: "expected table name after FROM" }
+            }
+            from_table = ft.text.lower()
+        }
+        // Optional table alias
+        if p.eat_kw("as") {
+            let _ = p.advance()
+        } else if p.cur().kind == TokKind.Ident && !is_clause_kw(p) {
+            let _ = p.advance()
+        }
+    }
+    let where_expr: Option<u64> = if p.eat_kw("where") {
+        .Some(parse_expr(mut p)?)
+    } else {
+        .None
+    }
+    let group_by = Vec.new<u64>()
+    if p.eat_kw("group") {
+        if !p.eat_kw("by") { fail SqlError.Syntax { msg: "expected BY after GROUP" } }
+        group_by.push(parse_expr(mut p)?)
+        while p.eat_kind(TokKind.Comma) {
+            group_by.push(parse_expr(mut p)?)
+        }
+    }
+    let having_expr: Option<u64> = if p.eat_kw("having") {
+        .Some(parse_expr(mut p)?)
+    } else {
+        .None
+    }
+    let order_by = Vec.new<OrderItem>()
+    if p.eat_kw("order") {
+        if !p.eat_kw("by") { fail SqlError.Syntax { msg: "expected BY after ORDER" } }
+        while true {
+            let oe = parse_expr(mut p)?
+            let desc = if p.eat_kw("desc") { true } else { let _ = p.eat_kw("asc"); false }
+            order_by.push(OrderItem { expr: oe, desc: desc })
+            if !p.eat_kind(TokKind.Comma) { break }
+        }
+    }
+    let limit: Option<u64> = if p.eat_kw("limit") {
+        let lt = p.advance()
+        let lv = std.num.parse_u64(lt.text) catch { _ => fail SqlError.Syntax { msg: "invalid LIMIT value" } }
+        .Some(lv)
+    } else {
+        .None
+    }
+    let offset = 0u64
+    if p.eat_kw("offset") {
+        let ot = p.advance()
+        offset = std.num.parse_u64(ot.text) catch { _ => fail SqlError.Syntax { msg: "invalid OFFSET value" } }
+    }
+    let _ = p.eat_kind(TokKind.Semicolon)
+    SelectStmt {
+        ctes: ctes,
+        distinct: distinct,
+        items: items,
+        from_table: from_table,
+        from_subquery: from_sub,
+        where_expr: where_expr,
+        group_by: group_by,
+        having_expr: having_expr,
+        order_by: order_by,
+        limit: limit,
+        offset: offset,
+    }
+}
+
+/// Parse a HogQL/SQL query string into a ParsedQuery AST.
+pub fn parse_query(sql: str) -> ParsedQuery fails { SqlError } {
+    let trimmed = sql.trim()
+    if trimmed.is_empty() {
+        fail SqlError.Syntax { msg: "empty SQL query" }
+    }
+    let toks = tokenize(trimmed)?
+    let p = Parser { toks: toks, pos: 0u64, exprs: Vec.new<Expr>() }
+    let root = parse_select(mut p)?
+    if p.cur().kind != TokKind.Eof {
+        fail SqlError.Syntax { msg: "unexpected trailing tokens in SQL query" }
+    }
+    ParsedQuery { exprs: p.exprs, root: root }
+}

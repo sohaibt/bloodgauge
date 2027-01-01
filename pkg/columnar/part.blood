@@ -1,8 +1,11 @@
 namespace bloodgauge.columnar
 
 /// Partition file magic: "BGP1" (0x42, 0x47, 0x50, 0x31).
+/// Version 3 stores an uncompressed per-property offset directory inside BLK_PROPS
+/// pointing to individually zstd-compressed property columns so HogQL/Insights only
+/// read and decompress the exact 1-2 property columns referenced by a query.
 pub const PART_MAGIC: u32 = 0x31504742u32
-pub const PART_VERSION: u32 = 2u32
+pub const PART_VERSION: u32 = 3u32
 pub const PART_BLOCK_COUNT: u64 = 9u64
 pub const PART_HEADER_LEN: u64 = 196u64
 pub const PART_MAX_BLOCK_BYTES: u64 = 67_108_864u64
@@ -28,6 +31,13 @@ pub struct PartHeader {
     pub max_seq_id: i64
     pub block_offs: Vec<u64>
     pub block_lens: Vec<u64>
+}
+
+/// Property directory entry inside BLK_PROPS (v3).
+pub struct PropDirEntry {
+    pub key: str
+    pub rel_off: u64
+    pub comp_len: u64
 }
 
 /// Summary indexes stored inside every immutable partition.
@@ -122,14 +132,15 @@ pub fn parse_top_level_props(json_str: str, sip_key: std.crypto.SipKey) -> std.S
         if i >= s.len || s[i] == 125u8 { break }
         if s[i] != 34u8 { break }
         let ke = match json_val_end(s, i) { .Some(v) => v, .None => break }
-        let k_raw = std.text.from_utf8_slice(s[i..ke]) catch { _ => break }
-        let key = std.json.decode<str>(k_raw) catch { _ => break }
+        let key = fast_unquote_key(s[i..ke])
         i = skip_ws(s, ke)
         if i >= s.len || s[i] != 58u8 { break }
         i = skip_ws(s, i + 1u64)
         let ve = match json_val_end(s, i) { .Some(v) => v, .None => break }
         let val = std.text.from_utf8_slice(s[i..ve]) catch { _ => break }
-        out.insert(move key, move val)
+        if !key.is_empty() {
+            out.insert(move key, move val)
+        }
         i = skip_ws(s, ve)
         if i < s.len && s[i] == 44u8 {
             i += 1u64
@@ -159,12 +170,36 @@ priv fn fast_unquote_key(s: [u8]) -> str {
     std.json.decode<str>(raw) catch { _ => "" }
 }
 
-/// Encode top-level event properties as per-property dictionary-encoded columnar blocks.
-/// Layout inside BLK_PROPS (before zstd compression):
-///   [n_props: u32 LE]
+/// Unquote a raw JSON string value (strips quotes fast when no escapes).
+pub fn unquote_prop_value(raw: str) -> str {
+    let b = std.bytes.of_str(raw)
+    let s = b.view_of()
+    if s.len >= 2u64 && s[0] == 34u8 && s[s.len - 1u64] == 34u8 {
+        let inner = s[1..(s.len - 1u64)]
+        let has_esc = false
+        for i in 0..inner.len {
+            if inner[i] == 92u8 {
+                has_esc = true
+                break
+            }
+        }
+        if !has_esc {
+            return std.text.from_utf8_slice(inner) catch { _ => raw.clone() }
+        }
+        return std.json.decode<str>(raw) catch { _ => raw.clone() }
+    }
+    raw.clone()
+}
+
+/// Encode top-level event properties as an uncompressed offset directory followed by
+/// individually zstd-compressed dictionary-encoded property columns (PART_VERSION = 3).
+/// Layout inside BLK_PROPS (stored UNCOMPRESSED at block level):
+///   [dir_len: u32 LE][n_props: u32 LE]
 ///   for each property:
-///     [key_len: u32 LE][key_bytes][col_len: u32 LE][encoded_dict_column_bytes]
-priv fn encode_per_property_columns(rows: [MemRow], sip_key: std.crypto.SipKey) -> Vec<u8> {
+///     [key_len: u32 LE][key_bytes][rel_off: u64 LE][comp_len: u32 LE]
+///   followed by concatenated zstd-compressed property columns starting at `rel_off`
+///   (relative to start of BLK_PROPS).
+priv fn encode_per_property_columns_v3(rows: [MemRow], sip_key: std.crypto.SipKey) -> Vec<u8> {
     let n = rows.len
     let key_to_idx = std.SecureMap.with_key<str, u64>(sip_key)
     let prop_keys = Vec.new<str>()
@@ -217,49 +252,157 @@ priv fn encode_per_property_columns(rows: [MemRow], sip_key: std.crypto.SipKey) 
         }
     }
 
-    let out = std.bytes.Bytes.with_capacity(64u64 + prop_keys.len() * 64u64)
-    out.push_u32_le(prop_keys.len().to_u32())
-    for ki in 0..prop_keys.len() {
-        let k = prop_keys[ki]
-        let enc_bytes = encode_dict_column(prop_dicts[ki], prop_codes[ki].view_of())
-        push_lp_str(mut out, k)
-        out.push_u32_le(enc_bytes.len().to_u32())
-        if enc_bytes.len() > 0u64 {
-            out.push_bytes(enc_bytes.view_of())
+    let n_props = prop_keys.len()
+    let comp_cols = Vec.with_capacity<Vec<u8>>(n_props)
+    let dir_size = 8u64
+    for ki in 0..n_props {
+        let raw_col = encode_dict_column(prop_dicts[ki], prop_codes[ki].view_of())
+        let c = std.compress.zstd.compress(raw_col.view_of())
+        comp_cols.push(move c)
+        dir_size += 4u64 + prop_keys[ki].len() + 8u64 + 4u64
+    }
+
+    let out = std.bytes.Bytes.with_capacity(dir_size + n_props * 256u64)
+    out.push_u32_le(dir_size.to_u32())
+    out.push_u32_le(n_props.to_u32())
+    let cur_rel = dir_size
+    for ki in 0..n_props {
+        let clen = comp_cols[ki].len()
+        push_lp_str(mut out, prop_keys[ki])
+        out.push_u64_le(cur_rel)
+        out.push_u32_le(clen.to_u32())
+        cur_rel += clen
+    }
+    for ki in 0..n_props {
+        let cv = comp_cols[ki].view_of()
+        if cv.len > 0u64 {
+            out.push_bytes(cv)
         }
     }
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Decoded per-property columnar set for reconstructing props_json or fast column reads.
+/// Read ONLY the uncompressed property directory from BLK_PROPS without decompressing any column.
+pub fn read_part_prop_dir(path: str, hdr: PartHeader) -> Vec<PropDirEntry> needs { std.sys.Fs } fails { ColError } {
+    let out = Vec.new<PropDirEntry>()
+    let blk_off = hdr.block_offs[BLK_PROPS]
+    let blk_len = hdr.block_lens[BLK_PROPS]
+    if blk_len < 8u64 {
+        return out
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch {
+        _ => fail ColError.Io { msg: "failed to open partition for prop dir" }
+    }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let head = std.bytes.Bytes.with_capacity(8u64)
+    let got_h = std.sys.Fs.read_at(fd, blk_off, 8u64, mut head) catch {
+        _ => fail ColError.Io { msg: "failed to read prop dir header" }
+    }
+    if got_h < 8u64 { return out }
+    let hb = head.view_of()
+    let dir_len = read_u32_le(hb, 0u64).to_u64()
+    let n_props = read_u32_le(hb, 4u64).to_u64()
+    if dir_len < 8u64 || dir_len > blk_len {
+        fail ColError.Corrupt { msg: "corrupt prop dir length" }
+    }
+    if n_props == 0u64 { return out }
+    let dir_buf = std.bytes.Bytes.with_capacity(dir_len - 8u64)
+    let got_d = std.sys.Fs.read_at(fd, blk_off + 8u64, dir_len - 8u64, mut dir_buf) catch {
+        _ => fail ColError.Io { msg: "failed to read prop dir entries" }
+    }
+    if got_d < dir_len - 8u64 {
+        fail ColError.Corrupt { msg: "truncated prop dir entries" }
+    }
+    let db = dir_buf.view_of()
+    let pos = 0u64
+    for _i in 0..n_props {
+        let (k, p1) = read_lp_str(db, pos)?
+        if p1 + 12u64 > db.len {
+            fail ColError.Corrupt { msg: "truncated prop dir offset" }
+        }
+        let rel_off = read_u64_le(db, p1)
+        let comp_len = read_u32_le(db, p1 + 8u64).to_u64()
+        out.push(PropDirEntry { key: k, rel_off: rel_off, comp_len: comp_len })
+        pos = p1 + 12u64
+    }
+    out
+}
+
+/// Return just the list of property keys stored in a partition (zero decompression).
+pub fn read_part_prop_names(path: str, hdr: PartHeader) -> Vec<str> needs { std.sys.Fs } fails { ColError } {
+    let dir = read_part_prop_dir(path, hdr)?
+    let out = Vec.with_capacity<str>(dir.len())
+    for i in 0..dir.len() {
+        out.push(dir[i].key.clone())
+    }
+    out
+}
+
+/// Read and decompress ONLY the single requested property column from a v3 partition.
+pub fn read_part_prop_column_at(path: str, hdr: PartHeader, prop_key: str) -> Option<DecodedDictColumn> needs { std.sys.Fs } fails { ColError } {
+    let dir = read_part_prop_dir(path, hdr)?
+    let blk_off = hdr.block_offs[BLK_PROPS]
+    for i in 0..dir.len() {
+        let e = dir[i]
+        if e.key == prop_key {
+            let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch {
+                _ => fail ColError.Io { msg: "failed to open partition for prop col" }
+            }
+            defer { let _ = try std.sys.Fs.close(move fd) }
+            let comp = std.bytes.Bytes.with_capacity(e.comp_len)
+            let got = std.sys.Fs.read_at(fd, blk_off + e.rel_off, e.comp_len, mut comp) catch {
+                _ => fail ColError.Io { msg: "failed to read compressed prop col" }
+            }
+            if got != e.comp_len {
+                fail ColError.Corrupt { msg: "truncated compressed prop col" }
+            }
+            let raw = std.compress.zstd.decompress(comp.view_of(), PART_MAX_BLOCK_BYTES) catch {
+                _ => fail ColError.Corrupt { msg: "failed to decompress prop col" }
+            }
+            return .Some(decode_dict_column(raw.view_of())?)
+        }
+    }
+    .None
+}
+
+/// Convenience wrapper reading header + single property column.
+pub fn read_part_prop_column(path: str, prop_key: str) -> Option<DecodedDictColumn> needs { std.sys.Fs } fails { ColError } {
+    let hdr = read_part_header(path)?
+    read_part_prop_column_at(path, hdr, prop_key)?
+}
+
+/// Decoded per-property columnar set for reconstructing props_json.
 pub struct DecodedPropCols {
     pub keys: Vec<str>
     pub cols: Vec<DecodedDictColumn>
 }
 
-pub fn decode_per_property_columns(b: [u8]) -> DecodedPropCols fails { ColError } {
-    if b.len < 4u64 {
-        fail ColError.Corrupt { msg: "truncated per-property block header" }
+pub fn decode_per_property_columns_v3(path: str, hdr: PartHeader) -> DecodedPropCols needs { std.sys.Fs } fails { ColError } {
+    let dir = read_part_prop_dir(path, hdr)?
+    let keys = Vec.with_capacity<str>(dir.len())
+    let cols = Vec.with_capacity<DecodedDictColumn>(dir.len())
+    if dir.is_empty() {
+        return DecodedPropCols { keys: keys, cols: cols }
     }
-    let n_props = read_u32_le(b, 0u64).to_u64()
-    let pos = 4u64
-    let keys = Vec.with_capacity<str>(n_props)
-    let cols = Vec.with_capacity<DecodedDictColumn>(n_props)
-    for _i in 0..n_props {
-        let (k, p1) = read_lp_str(b, pos)?
-        if p1 + 4u64 > b.len {
-            fail ColError.Corrupt { msg: "truncated property column length" }
+    let blk_off = hdr.block_offs[BLK_PROPS]
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch {
+        _ => fail ColError.Io { msg: "failed to open partition for all prop cols" }
+    }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    for i in 0..dir.len() {
+        let e = dir[i]
+        let comp = std.bytes.Bytes.with_capacity(e.comp_len)
+        let got = std.sys.Fs.read_at(fd, blk_off + e.rel_off, e.comp_len, mut comp) catch {
+            _ => fail ColError.Io { msg: "failed to read prop col" }
         }
-        let clen = read_u32_le(b, p1).to_u64()
-        let start = p1 + 4u64
-        let end = start + clen
-        if end > b.len {
-            fail ColError.Corrupt { msg: "truncated property column payload" }
+        if got != e.comp_len {
+            fail ColError.Corrupt { msg: "truncated prop col" }
         }
-        let col = decode_dict_column(b[start..end])?
-        keys.push(k)
-        cols.push(move col)
-        pos = end
+        let raw = std.compress.zstd.decompress(comp.view_of(), PART_MAX_BLOCK_BYTES) catch {
+            _ => fail ColError.Corrupt { msg: "failed to decompress prop col" }
+        }
+        keys.push(e.key.clone())
+        cols.push(decode_dict_column(raw.view_of())?)
     }
     DecodedPropCols { keys: keys, cols: cols }
 }
@@ -271,16 +414,10 @@ pub fn reconstruct_props_json(pc: DecodedPropCols, row_idx: u64) -> str {
     let first = true
     for i in 0..pc.keys.len() {
         let code = pc.cols[i].codes[row_idx]
-        if code == 0u32 {
-            continue
-        }
+        if code == 0u32 { continue }
         let raw_val = pc.cols[i].get(row_idx)
-        if raw_val.is_empty() {
-            continue
-        }
-        if !first {
-            out.push_byte(44u8)
-        }
+        if raw_val.is_empty() { continue }
+        if !first { out.push_byte(44u8) }
         first = false
         std.json.push_str_with(mut out, pc.keys[i], std.json.PutStrOptions {})
         out.push_byte(58u8)
@@ -288,29 +425,6 @@ pub fn reconstruct_props_json(pc: DecodedPropCols, row_idx: u64) -> str {
     }
     out.push_byte(125u8)
     out.to_str() catch { std.Malformed { .. } => "{}" }
-}
-
-/// Read a single property column directly without decoding other properties (used by HogQL/Insights).
-pub fn read_part_prop_column(path: str, prop_key: str) -> Option<DecodedDictColumn> needs { std.sys.Fs } fails { ColError } {
-    let hdr = read_part_header(path)?
-    let raw = read_part_block(path, hdr, BLK_PROPS)?
-    let b = raw.view_of()
-    if b.len < 4u64 { return .None }
-    let n_props = read_u32_le(b, 0u64).to_u64()
-    let pos = 4u64
-    for _i in 0..n_props {
-        let (k, p1) = read_lp_str(b, pos)?
-        if p1 + 4u64 > b.len { return .None }
-        let clen = read_u32_le(b, p1).to_u64()
-        let start = p1 + 4u64
-        let end = start + clen
-        if end > b.len { return .None }
-        if k == prop_key {
-            return .Some(decode_dict_column(b[start..end])?)
-        }
-        pos = end
-    }
-    .None
 }
 
 priv fn encode_summary(rows: [MemRow], sip_key: std.crypto.SipKey) -> Vec<u8> {
@@ -352,7 +466,7 @@ priv fn encode_summary(rows: [MemRow], sip_key: std.crypto.SipKey) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Write an immutable per-property dictionary-encoded, zstd-compressed columnar partition atomically.
+/// Write an immutable v3 columnar partition with individually zstd-compressed property columns.
 pub fn write_partition(parts_dir: str, part_id: u64, rows: [MemRow], sip_key: std.crypto.SipKey) -> PartMeta needs { std.sys.Fs } fails { ColError } {
     if rows.len == 0u64 {
         fail ColError.BadInput { msg: "cannot write empty partition" }
@@ -390,6 +504,7 @@ pub fn write_partition(parts_dir: str, part_id: u64, rows: [MemRow], sip_key: st
         did_codes.push(did_dict.intern(r.distinct_id))
     }
 
+    let props_v3 = encode_per_property_columns_v3(rows, sip_key)
     let raw_blocks: Vec<Vec<u8>> = [
         std.bytes.Bytes.into_vec(move seq_buf),
         std.bytes.Bytes.into_vec(move ts_buf),
@@ -397,15 +512,19 @@ pub fn write_partition(parts_dir: str, part_id: u64, rows: [MemRow], sip_key: st
         std.bytes.Bytes.into_vec(move uuid_buf),
         encode_dict_column(ev_dict, ev_codes.view_of()),
         encode_dict_column(did_dict, did_codes.view_of()),
-        encode_per_property_columns(rows, sip_key),
+        [],
         encode_summary(rows, sip_key),
         bloom.clone(),
     ]
 
     let comp_blocks = Vec.with_capacity<Vec<u8>>(PART_BLOCK_COUNT)
     for i in 0..PART_BLOCK_COUNT {
-        let c = std.compress.zstd.compress(raw_blocks[i].view_of())
-        comp_blocks.push(move c)
+        if i == BLK_PROPS {
+            comp_blocks.push(props_v3.clone())
+        } else {
+            let c = std.compress.zstd.compress(raw_blocks[i].view_of())
+            comp_blocks.push(move c)
+        }
     }
 
     let hdr = std.bytes.Bytes.with_capacity(PART_HEADER_LEN)
@@ -523,7 +642,7 @@ pub fn read_part_header(path: str) -> PartHeader needs { std.sys.Fs } fails { Co
     }
 }
 
-/// Read and decompress a single column block from a partition file.
+/// Read and decompress a single compressed block (not BLK_PROPS, which is a directory).
 pub fn read_part_block(path: str, hdr: PartHeader, block_idx: u64) -> Vec<u8> needs { std.sys.Fs } fails { ColError } {
     let off = hdr.block_offs[block_idx]
     let blen = hdr.block_lens[block_idx]
@@ -543,12 +662,43 @@ pub fn read_part_block(path: str, hdr: PartHeader, block_idx: u64) -> Vec<u8> ne
     }
 }
 
-/// Load the persisted per-partition Bloom filter from disk (P1-1).
+/// Vectorized column readers for HogQL and Insights.
+pub fn read_part_ts_col(path: str, hdr: PartHeader) -> Vec<i64> needs { std.sys.Fs } fails { ColError } {
+    let raw = read_part_block(path, hdr, BLK_TS)?
+    let b = raw.view_of()
+    let n = hdr.row_count
+    let out = Vec.with_capacity<i64>(n)
+    for i in 0..n {
+        out.push(hdr.min_ts_ms + read_u64_le(b, i * 8u64).to_i64())
+    }
+    out
+}
+
+pub fn read_part_person_col(path: str, hdr: PartHeader) -> Vec<u64> needs { std.sys.Fs } fails { ColError } {
+    let raw = read_part_block(path, hdr, BLK_PERSON)?
+    let b = raw.view_of()
+    let n = hdr.row_count
+    let out = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        out.push(read_u64_le(b, i * 8u64))
+    }
+    out
+}
+
+pub fn read_part_event_col(path: str, hdr: PartHeader) -> DecodedDictColumn needs { std.sys.Fs } fails { ColError } {
+    let raw = read_part_block(path, hdr, BLK_EVENT)?
+    decode_dict_column(raw.view_of())?
+}
+
+pub fn read_part_distinct_col(path: str, hdr: PartHeader) -> DecodedDictColumn needs { std.sys.Fs } fails { ColError } {
+    let raw = read_part_block(path, hdr, BLK_DISTINCT)?
+    decode_dict_column(raw.view_of())?
+}
+
 pub fn read_part_bloom(path: str, hdr: PartHeader) -> Vec<u8> needs { std.sys.Fs } {
     read_part_block(path, hdr, BLK_BLOOM) catch { _ => [] }
 }
 
-/// Check if an event_uuid exists inside a partition's UUID column.
 pub fn part_contains_uuid(path: str, target_uuid: str) -> bool needs { std.sys.Fs } {
     let hdr = read_part_header(path) catch { _ => return false }
     let raw = read_part_block(path, hdr, BLK_UUID) catch { _ => return false }
@@ -563,6 +713,48 @@ pub fn part_contains_uuid(path: str, target_uuid: str) -> bool needs { std.sys.F
         pos = next_pos
     }
     false
+}
+
+/// Read all rows from a partition as MemRow (used by physical GDPR compaction).
+pub fn read_part_all_mem_rows(path: str) -> Vec<MemRow> needs { std.sys.Fs } fails { ColError } {
+    let hdr = read_part_header(path)?
+    let n = hdr.row_count
+    let out = Vec.with_capacity<MemRow>(n)
+    if n == 0u64 { return out }
+
+    let seq_raw = read_part_block(path, hdr, BLK_SEQ)?
+    let ts_raw = read_part_block(path, hdr, BLK_TS)?
+    let pid_raw = read_part_block(path, hdr, BLK_PERSON)?
+    let uuid_raw = read_part_block(path, hdr, BLK_UUID)?
+    let ev_raw = read_part_block(path, hdr, BLK_EVENT)?
+    let did_raw = read_part_block(path, hdr, BLK_DISTINCT)?
+    let ev_col = decode_dict_column(ev_raw.view_of())?
+    let did_col = decode_dict_column(did_raw.view_of())?
+    let prop_cols = decode_per_property_columns_v3(path, hdr)?
+
+    let uuids = Vec.with_capacity<str>(n)
+    let ub = uuid_raw.view_of()
+    let upos = 0u64
+    for _i in 0..n {
+        let (u, np) = read_lp_str(ub, upos)?
+        uuids.push(u)
+        upos = np
+    }
+    let sb = seq_raw.view_of()
+    let tb = ts_raw.view_of()
+    let pb = pid_raw.view_of()
+    for i in 0..n {
+        out.push(MemRow {
+            seq_id: read_i64_le(sb, i * 8u64),
+            ts_ms: hdr.min_ts_ms + read_u64_le(tb, i * 8u64).to_i64(),
+            person_id: read_u64_le(pb, i * 8u64),
+            event_uuid: uuids[i].clone(),
+            event_name: ev_col.get(i),
+            distinct_id: did_col.get(i),
+            props_json: reconstruct_props_json(prop_cols, i),
+        })
+    }
+    out
 }
 
 /// Scan recent events from a partition, reconstructing props_json from per-property columns
@@ -586,11 +778,10 @@ pub fn scan_part_events(
     let uuid_raw = read_part_block(path, hdr, BLK_UUID)?
     let ev_raw = read_part_block(path, hdr, BLK_EVENT)?
     let did_raw = read_part_block(path, hdr, BLK_DISTINCT)?
-    let props_raw = read_part_block(path, hdr, BLK_PROPS)?
 
     let ev_col = decode_dict_column(ev_raw.view_of())?
     let did_col = decode_dict_column(did_raw.view_of())?
-    let prop_cols = decode_per_property_columns(props_raw.view_of())?
+    let prop_cols = decode_per_property_columns_v3(path, hdr)?
 
     let uuids = Vec.with_capacity<str>(n)
     let ub = uuid_raw.view_of()
@@ -610,16 +801,10 @@ pub fn scan_part_events(
         i -= 1u64
         let raw_pid = read_u64_le(pb, i * 8u64)
         let canon_pid = people.canonical_readonly(raw_pid)
-        if people.is_tombstoned(canon_pid) {
-            continue
-        }
-        if filter_person > 0u64 && canon_pid != people.canonical_readonly(filter_person) {
-            continue
-        }
+        if people.is_tombstoned(canon_pid) { continue }
+        if filter_person > 0u64 && canon_pid != people.canonical_readonly(filter_person) { continue }
         let ev_name = ev_col.get(i)
-        if !filter_event.is_empty() && ev_name != filter_event {
-            continue
-        }
+        if !filter_event.is_empty() && ev_name != filter_event { continue }
         let seq_id = read_i64_le(sb, i * 8u64)
         let ts_ms = hdr.min_ts_ms + read_u64_le(tb, i * 8u64).to_i64()
         out.push(StoredEvent {
@@ -636,8 +821,7 @@ pub fn scan_part_events(
 }
 
 /// Read partition summary indexes (HLL + event counts + Roaring bitmaps).
-pub fn read_part_summary(path: str, sip_key: std.crypto.SipKey) -> PartSummary needs { std.sys.Fs } fails { ColError } {
-    let hdr = read_part_header(path)?
+pub fn read_part_summary_at(path: str, hdr: PartHeader, sip_key: std.crypto.SipKey) -> PartSummary needs { std.sys.Fs } fails { ColError } {
     let raw = read_part_block(path, hdr, BLK_SUMMARY)?
     let b = raw.view_of()
     if b.len < 8u64 {
@@ -676,4 +860,9 @@ pub fn read_part_summary(path: str, sip_key: std.crypto.SipKey) -> PartSummary n
         pos = bm_end
     }
     PartSummary { hll_all: hll, event_counts: counts, event_bitmaps: bms }
+}
+
+pub fn read_part_summary(path: str, sip_key: std.crypto.SipKey) -> PartSummary needs { std.sys.Fs } fails { ColError } {
+    let hdr = read_part_header(path)?
+    read_part_summary_at(path, hdr, sip_key)?
 }

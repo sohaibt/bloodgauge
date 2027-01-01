@@ -1,0 +1,1077 @@
+namespace bloodgauge.hogql
+
+pub const MAX_RESULT_ROWS: u64 = 10_000u64
+pub const MAX_GROUPS: u64 = 50_000u64
+
+/// HogQL query execution result (PostHog-compatible columns + results matrix).
+@derive(std.Json)
+pub struct QueryResult {
+    pub columns: Vec<str>
+    pub results_json: Vec<Vec<str>>
+    pub row_count: u64
+    pub query_ms: f64
+    pub fast_path: str
+}
+
+/// Format QueryResult as PostHog-compatible JSON (`{"columns":[...],"results":[[...]],"timings":...}`).
+pub fn format_query_json(r: QueryResult) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"columns\":")
+    out.push_str(std.json.encode(r.columns))
+    out.push_str(",\"results\":[")
+    for i in 0..r.results_json.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_byte(91u8)
+        let row = r.results_json[i]
+        for j in 0..row.len() {
+            if j > 0u64 { out.push_byte(44u8) }
+            out.push_str(row[j])
+        }
+        out.push_byte(93u8)
+    }
+    out.push_str("],\"row_count\":${r.row_count},\"query_ms\":${r.query_ms},\"fast_path\":")
+    std.json.push_str_with(mut out, r.fast_path, std.json.PutStrOptions {})
+    out.push_byte(125u8)
+    out.to_str() catch { _ => "{\"columns\":[],\"results\":[]}" }
+}
+
+/// Format QueryResult as CSV.
+pub fn format_query_csv(r: QueryResult) -> str {
+    let out = std.bytes.Bytes.new()
+    for j in 0..r.columns.len() {
+        if j > 0u64 { out.push_byte(44u8) }
+        out.push_str(r.columns[j])
+    }
+    out.push_byte(10u8)
+    for i in 0..r.results_json.len() {
+        let row = r.results_json[i]
+        for j in 0..row.len() {
+            if j > 0u64 { out.push_byte(44u8) }
+            out.push_str(row[j])
+        }
+        out.push_byte(10u8)
+    }
+    out.to_str() catch { _ => "" }
+}
+
+/// Format QueryResult as an aligned ASCII table for `bloodgauge ask`.
+pub fn format_query_table(r: QueryResult) -> str {
+    let out = std.bytes.Bytes.new()
+    for j in 0..r.columns.len() {
+        if j > 0u64 { out.push_str(" | ") }
+        out.push_str(r.columns[j])
+    }
+    out.push_str("\n")
+    for i in 0..r.results_json.len() {
+        let row = r.results_json[i]
+        for j in 0..row.len() {
+            if j > 0u64 { out.push_str(" | ") }
+            out.push_str(row[j])
+        }
+        out.push_byte(10u8)
+    }
+    out.push_str("(${r.row_count} rows in ${r.query_ms} ms, path=${r.fast_path})\n")
+    out.to_str() catch { _ => "" }
+}
+
+/// Row context passed into expression evaluation.
+priv struct RowCtx {
+    pub seq_id: i64
+    pub ts_ms: i64
+    pub person_id: u64
+    pub event_name: str
+    pub distinct_id: str
+    pub event_uuid: str
+    pub props_json: str
+    pub props_map: Option<std.SecureMap<str, str>>
+    pub person_props_json: str
+    pub person_props_map: Option<std.SecureMap<str, str>>
+    pub row_props: Vec<(str, str)>
+}
+
+priv fn eval_expr(
+    pq: ParsedQuery,
+    expr_id: u64,
+    row: RowCtx,
+    params: std.SecureMap<str, Val>,
+    cohorts: std.SecureMap<str, bitmap.Roaring>,
+    now_ms: i64,
+    sip_key: std.crypto.SipKey,
+) -> Val {
+    match pq.exprs[expr_id] {
+        Expr.Null => Val.Null,
+        Expr.Bool { val } => Val.Bool { val: val },
+        Expr.Int { val } => Val.Int { val: val },
+        Expr.Float { val } => Val.Float { val: val },
+        Expr.Str { val } => Val.Str { val: val.clone() },
+        Expr.Star => Val.Int { val: 1i64 },
+        Expr.Param { name } => params.get_cloned_str(name) ?? Val.Null,
+        Expr.Ident { name } => {
+            let nl = name.lower()
+            if nl == "event" || nl == "event_name" { Val.Str { val: row.event_name.clone() } }
+            else if nl == "distinct_id" { Val.Str { val: row.distinct_id.clone() } }
+            else if nl == "person_id" { Val.Int { val: row.person_id.to_i64() } }
+            else if nl == "timestamp" || nl == "ts_ms" { Val.Int { val: row.ts_ms / 1000i64 } }
+            else if nl == "uuid" || nl == "event_uuid" { Val.Str { val: row.event_uuid.clone() } }
+            else if nl == "id" { Val.Int { val: row.seq_id } }
+            else if nl == "properties" { Val.Str { val: row.props_json.clone() } }
+            else {
+                for kv in row.row_props {
+                    if kv.0 == name { return Val.Str { val: kv.1.clone() } }
+                }
+                Val.Null
+            }
+        },
+        Expr.Prop { is_person, key } => {
+            if is_person {
+                let pm = match row.person_props_map {
+                    .Some(m) => m,
+                    .None => bloodgauge.columnar.parse_top_level_props(row.person_props_json, sip_key),
+                }
+                match pm.get_cloned_str(key) {
+                    .Some(rv) => Val.Str { val: bloodgauge.columnar.unquote_prop_value(rv) },
+                    .None => Val.Null,
+                }
+            } else {
+                for kv in row.row_props {
+                    if kv.0 == key {
+                        return if kv.1.is_empty() { Val.Null } else { Val.Str { val: kv.1.clone() } }
+                    }
+                }
+                let pm = match row.props_map {
+                    .Some(m) => m,
+                    .None => bloodgauge.columnar.parse_top_level_props(row.props_json, sip_key),
+                }
+                match pm.get_cloned_str(key) {
+                    .Some(rv) => Val.Str { val: bloodgauge.columnar.unquote_prop_value(rv) },
+                    .None => Val.Null,
+                }
+            }
+        },
+        Expr.Unary { op, arg } => {
+            let v = eval_expr(pq, arg, row, params, cohorts, now_ms, sip_key)
+            if op == "not" { Val.Bool { val: !v.as_bool() } }
+            else if op == "-" { Val.Float { val: -v.as_f64() } }
+            else { v }
+        },
+        Expr.Binary { op, left, right } => {
+            let lv = eval_expr(pq, left, row, params, cohorts, now_ms, sip_key)
+            if op == "and" {
+                if !lv.as_bool() { return Val.Bool { val: false } }
+                return Val.Bool { val: eval_expr(pq, right, row, params, cohorts, now_ms, sip_key).as_bool() }
+            }
+            if op == "or" {
+                if lv.as_bool() { return Val.Bool { val: true } }
+                return Val.Bool { val: eval_expr(pq, right, row, params, cohorts, now_ms, sip_key).as_bool() }
+            }
+            let rv = eval_expr(pq, right, row, params, cohorts, now_ms, sip_key)
+            match op {
+                "=" => Val.Bool { val: val_eq(lv, rv) },
+                "!=" => Val.Bool { val: !val_eq(lv, rv) },
+                "<" => Val.Bool { val: val_cmp(lv, rv) == Ordering.Less },
+                "<=" => Val.Bool { val: val_cmp(lv, rv) != Ordering.Greater },
+                ">" => Val.Bool { val: val_cmp(lv, rv) == Ordering.Greater },
+                ">=" => Val.Bool { val: val_cmp(lv, rv) != Ordering.Less },
+                "+" => Val.Float { val: lv.as_f64() + rv.as_f64() },
+                "-" => Val.Float { val: lv.as_f64() - rv.as_f64() },
+                "*" => Val.Float { val: lv.as_f64() * rv.as_f64() },
+                "/" => {
+                    let d = rv.as_f64()
+                    if d == 0.0 { Val.Null } else { Val.Float { val: lv.as_f64() / d } }
+                },
+                "%" => {
+                    let d = rv.as_i64()
+                    if d == 0i64 { Val.Null } else { Val.Int { val: lv.as_i64() % d } }
+                },
+                "||" => Val.Str { val: "${lv.as_str()}${rv.as_str()}" },
+                "like" => Val.Bool { val: sql_like(lv.as_str(), rv.as_str(), false) },
+                "ilike" => Val.Bool { val: sql_like(lv.as_str(), rv.as_str(), true) },
+                _ => Val.Null,
+            }
+        },
+        Expr.Call { name, distinct: _, args } => {
+            let vals = Vec.with_capacity<Val>(args.len())
+            for a in args {
+                vals.push(eval_expr(pq, a, row, params, cohorts, now_ms, sip_key))
+            }
+            eval_scalar_func(name, vals.view_of(), now_ms, sip_key)
+        },
+        Expr.InList { expr, negated, items } => {
+            let lv = eval_expr(pq, expr, row, params, cohorts, now_ms, sip_key)
+            let found = false
+            for it in items {
+                if val_eq(lv, eval_expr(pq, it, row, params, cohorts, now_ms, sip_key)) {
+                    found = true
+                    break
+                }
+            }
+            Val.Bool { val: if negated { !found } else { found } }
+        },
+        Expr.InCohort { expr, negated, cohort_ref } => {
+            let lv = eval_expr(pq, expr, row, params, cohorts, now_ms, sip_key)
+            let pid = lv.as_i64().to_u32()
+            let found = match cohorts.get_cloned_str(cohort_ref.lower()) {
+                .Some(bm) => bm.contains(pid),
+                .None => false,
+            }
+            Val.Bool { val: if negated { !found } else { found } }
+        },
+        Expr.IsNull { expr, negated } => {
+            let is_n = eval_expr(pq, expr, row, params, cohorts, now_ms, sip_key).is_null()
+            Val.Bool { val: if negated { !is_n } else { is_n } }
+        },
+        Expr.Between { expr, negated, lo, hi } => {
+            let lv = eval_expr(pq, expr, row, params, cohorts, now_ms, sip_key)
+            let a = eval_expr(pq, lo, row, params, cohorts, now_ms, sip_key)
+            let b = eval_expr(pq, hi, row, params, cohorts, now_ms, sip_key)
+            let ok = val_cmp(lv, a) != Ordering.Less && val_cmp(lv, b) != Ordering.Greater
+            Val.Bool { val: if negated { !ok } else { ok } }
+        },
+    }
+}
+
+priv fn expr_contains_agg(pq: ParsedQuery, id: u64) -> bool {
+    match pq.exprs[id] {
+        Expr.Call { name, distinct: _, args } => {
+            if is_agg_func(name) { return true }
+            for a in args { if expr_contains_agg(pq, a) { return true } }
+            false
+        },
+        Expr.Binary { op: _, left, right } => expr_contains_agg(pq, left) || expr_contains_agg(pq, right),
+        Expr.Unary { op: _, arg } => expr_contains_agg(pq, arg),
+        _ => false,
+    }
+}
+
+priv fn collect_props_needed(pq: ParsedQuery, id: u64, mut out: Vec<str>) {
+    match pq.exprs[id] {
+        Expr.Prop { is_person, key } => {
+            if !is_person && !out.contains(key) {
+                out.push(key.clone())
+            }
+        },
+        Expr.Binary { op: _, left, right } => {
+            collect_props_needed(pq, left, mut out)
+            collect_props_needed(pq, right, mut out)
+        },
+        Expr.Unary { op: _, arg } => collect_props_needed(pq, arg, mut out),
+        Expr.Call { name: _, distinct: _, args } => {
+            for a in args { collect_props_needed(pq, a, mut out) }
+        },
+        Expr.InList { expr, negated: _, items } => {
+            collect_props_needed(pq, expr, mut out)
+            for it in items { collect_props_needed(pq, it, mut out) }
+        },
+        Expr.IsNull { expr, negated: _ } => collect_props_needed(pq, expr, mut out),
+        Expr.Between { expr, negated: _, lo, hi } => {
+            collect_props_needed(pq, expr, mut out)
+            collect_props_needed(pq, lo, mut out)
+            collect_props_needed(pq, hi, mut out)
+        },
+        _ => {},
+    }
+}
+
+priv fn expr_label(pq: ParsedQuery, item: SelectItem) -> str {
+    if !item.alias.is_empty() { return item.alias.clone() }
+    match pq.exprs[item.expr] {
+        Expr.Ident { name } => name.clone(),
+        Expr.Prop { is_person, key } => if is_person { "person.properties.${key}" } else { "properties.${key}" },
+        Expr.Call { name, distinct: _, args: _ } => name.clone(),
+        Expr.Star => "*",
+        _ => "col",
+    }
+}
+
+/// Accumulator state for one aggregate expression inside one group.
+priv struct AggState {
+    pub kind: str
+    pub count: u64
+    pub sum: f64
+    pub has_val: bool
+    pub min_val: Val
+    pub max_val: Val
+    pub arg_key: Val
+    pub last_val: Val
+    pub uniq_set: std.SecureMap<str, u8>
+    pub uniq_bm: bitmap.Roaring
+    pub samples: Vec<f64>
+}
+
+priv fn AggState.new(kind: str, sip_key: std.crypto.SipKey) -> AggState {
+    AggState {
+        kind: kind.clone(),
+        count: 0u64,
+        sum: 0.0,
+        has_val: false,
+        min_val: Val.Null,
+        max_val: Val.Null,
+        arg_key: Val.Null,
+        last_val: Val.Null,
+        uniq_set: std.SecureMap.with_key<str, u8>(sip_key),
+        uniq_bm: bitmap.Roaring.new(),
+        samples: Vec.new<f64>(),
+    }
+}
+
+priv fn AggState.update(mut st: AggState, vals: [Val], is_distinct: bool) {
+    let k = st.kind
+    let a0 = if vals.len > 0u64 { vals[0] } else { Val.Null }
+    let a1 = if vals.len > 1u64 { vals[1] } else { Val.Null }
+    if k == "count" {
+        if vals.len == 0u64 || !a0.is_null() {
+            if is_distinct && vals.len > 0u64 {
+                st.uniq_set.insert(a0.as_str(), 1u8)
+            } else {
+                st.count += 1u64
+            }
+        }
+    } else if k == "countif" {
+        if a0.as_bool() { st.count += 1u64 }
+    } else if k == "countdistinct" || k == "uniq" || k == "uniqexact" || k == "uniqhll12" || k == "uniqcombined" {
+        match a0 {
+            Val.Int { val } => { let _ = st.uniq_bm.insert(val.to_u32()) },
+            Val.Null => {},
+            _ => { st.uniq_set.insert(a0.as_str(), 1u8) },
+        }
+    } else if k == "uniqif" {
+        if a1.as_bool() {
+            match a0 {
+                Val.Int { val } => { let _ = st.uniq_bm.insert(val.to_u32()) },
+                Val.Null => {},
+                _ => { st.uniq_set.insert(a0.as_str(), 1u8) },
+            }
+        }
+    } else if k == "sum" {
+        if !a0.is_null() { st.sum += a0.as_f64(); st.count += 1u64 }
+    } else if k == "sumif" {
+        if a1.as_bool() && !a0.is_null() { st.sum += a0.as_f64(); st.count += 1u64 }
+    } else if k == "avg" {
+        if !a0.is_null() { st.sum += a0.as_f64(); st.count += 1u64 }
+    } else if k == "avgif" {
+        if a1.as_bool() && !a0.is_null() { st.sum += a0.as_f64(); st.count += 1u64 }
+    } else if k == "min" || (k == "minif" && a1.as_bool()) {
+        if !a0.is_null() && (!st.has_val || val_cmp(a0, st.min_val) == Ordering.Less) {
+            st.min_val = a0
+            st.has_val = true
+        }
+    } else if k == "max" || (k == "maxif" && a1.as_bool()) {
+        if !a0.is_null() && (!st.has_val || val_cmp(a0, st.max_val) == Ordering.Greater) {
+            st.max_val = a0
+            st.has_val = true
+        }
+    } else if k == "argmax" {
+        if !st.has_val || val_cmp(a1, st.arg_key) == Ordering.Greater {
+            st.arg_key = a1
+            st.last_val = a0
+            st.has_val = true
+        }
+    } else if k == "argmin" {
+        if !st.has_val || val_cmp(a1, st.arg_key) == Ordering.Less {
+            st.arg_key = a1
+            st.last_val = a0
+            st.has_val = true
+        }
+    } else if k == "any" {
+        if !st.has_val && !a0.is_null() { st.last_val = a0; st.has_val = true }
+    } else if k == "anylast" {
+        if !a0.is_null() { st.last_val = a0; st.has_val = true }
+    } else if k == "quantile" || k == "quantileexact" || k == "median" {
+        let v = if k == "median" { a0.as_f64() } else { a1.as_f64() }
+        if st.samples.len() < 10_000u64 { st.samples.push(v) }
+    }
+}
+
+priv fn AggState.finish(st: AggState, is_distinct: bool, q_param: f64) -> Val {
+    let k = st.kind
+    if k == "count" {
+        Val.Int { val: (if is_distinct { st.uniq_set.len() } else { st.count }).to_i64() }
+    } else if k == "countif" {
+        Val.Int { val: st.count.to_i64() }
+    } else if k == "countdistinct" || k == "uniq" || k == "uniqexact" || k == "uniqhll12" || k == "uniqcombined" || k == "uniqif" {
+        Val.Int { val: (st.uniq_bm.len() + st.uniq_set.len()).to_i64() }
+    } else if k == "sum" || k == "sumif" {
+        Val.Float { val: st.sum }
+    } else if k == "avg" || k == "avgif" {
+        if st.count == 0u64 { Val.Null } else { Val.Float { val: st.sum / st.count.to_f64() } }
+    } else if k == "min" || k == "minif" {
+        if st.has_val { st.min_val } else { Val.Null }
+    } else if k == "max" || k == "maxif" {
+        if st.has_val { st.max_val } else { Val.Null }
+    } else if k == "argmax" || k == "argmin" || k == "any" || k == "anylast" {
+        if st.has_val { st.last_val } else { Val.Null }
+    } else if k == "quantile" || k == "quantileexact" || k == "median" {
+        if st.samples.is_empty() { return Val.Null }
+        let sorted = st.samples.clone()
+        sorted.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+        let p = if k == "median" { 0.5 } else { q_param }
+        let idx = ((sorted.len() - 1u64).to_f64() * p).round().to_u64()
+        let clamped = if idx >= sorted.len() { sorted.len() - 1u64 } else { idx }
+        Val.Float { val: sorted[clamped] }
+    } else {
+        Val.Null
+    }
+}
+
+/// Fast-path check for pure summary-accelerated queries (no tombstones):
+/// - SELECT count() / uniq(person_id) FROM events [WHERE event = 'X']
+/// - SELECT event, count(), uniq(person_id) FROM events [WHERE event = 'X'] GROUP BY event
+priv fn try_summary_fast_path(
+    store: bloodgauge.columnar.ProjectStore,
+    pq: ParsedQuery,
+    t0: u64,
+) -> Option<QueryResult> needs { std.sys.Fs, std.sys.Clock } {
+    let st = pq.root
+    if st.from_table != "events" || st.having_expr.is_some() || st.distinct {
+        return .None
+    }
+    if !store.people.tombstoned.is_empty() {
+        return .None
+    }
+    // Allow optional single equality filter: WHERE event = 'X'
+    let filter_ev = ""
+    if st.where_expr is .Some(we) {
+        match pq.exprs[we] {
+            Expr.Binary { op, left, right } => {
+                if op != "=" { return .None }
+                match (pq.exprs[left], pq.exprs[right]) {
+                    (Expr.Ident { name }, Expr.Str { val }) => {
+                        if name.lower() == "event" || name.lower() == "event_name" {
+                            filter_ev = val.clone()
+                        } else {
+                            return .None
+                        }
+                    },
+                    _ => return .None,
+                }
+            },
+            _ => return .None,
+        }
+    }
+    if st.group_by.len() > 1u64 {
+        return .None
+    }
+    let group_by_event = false
+    if st.group_by.len() == 1u64 {
+        match pq.exprs[st.group_by[0]] {
+            Expr.Ident { name } => {
+                if name.lower() == "event" || name.lower() == "event_name" {
+                    group_by_event = true
+                } else {
+                    return .None
+                }
+            },
+            _ => return .None,
+        }
+    }
+    let item_kinds = Vec.new<str>()
+    let has_agg = false
+    for it in st.items {
+        match pq.exprs[it.expr] {
+            Expr.Ident { name } => {
+                if group_by_event && (name.lower() == "event" || name.lower() == "event_name") {
+                    item_kinds.push("event")
+                } else {
+                    return .None
+                }
+            },
+            Expr.Call { name, distinct: _, args } => {
+                if name == "count" && (args.is_empty() || match pq.exprs[args[0]] { Expr.Star => true, _ => false }) {
+                    item_kinds.push("count")
+                    has_agg = true
+                } else if (name == "uniq" || name == "uniqhll12" || name == "uniqexact" || name == "countdistinct") && args.len() == 1u64 {
+                    match pq.exprs[args[0]] {
+                        Expr.Ident { name: an } => {
+                            if an.lower() == "person_id" {
+                                item_kinds.push("uniq")
+                                has_agg = true
+                            } else {
+                                return .None
+                            }
+                        },
+                        _ => return .None,
+                    }
+                } else {
+                    return .None
+                }
+            },
+            _ => return .None,
+        }
+    }
+    if !has_agg { return .None }
+
+    let total_count = 0u64
+    let global_bm = bitmap.Roaring.new()
+    let ev_counts = std.SecureMap.with_key<str, u64>(store.sip_key)
+    let ev_bms = std.SecureMap.with_key<str, bitmap.Roaring>(store.sip_key)
+    let need_bm = false
+    for k in item_kinds { if k == "uniq" { need_bm = true } }
+    let has_ev_filter = !filter_ev.is_empty()
+
+    for pi in 0..store.parts.len() {
+        let pm = store.parts[pi]
+        if !has_ev_filter && !group_by_event && !need_bm {
+            total_count += pm.row_count
+            continue
+        }
+        let hdr = match (try bloodgauge.columnar.read_part_header(pm.path)) { .Ok(h) => h, .Err(_) => return .None }
+        let sum = match (try bloodgauge.columnar.read_part_summary_at(pm.path, hdr, store.sip_key)) { .Ok(sm) => sm, .Err(_) => return .None }
+        if has_ev_filter {
+            let c = sum.event_counts.get_cloned_str(filter_ev) ?? 0u64
+            total_count += c
+            if group_by_event && c > 0u64 {
+                ev_counts.insert(filter_ev.clone(), (ev_counts.get_cloned_str(filter_ev) ?? 0u64) + c)
+            }
+            if need_bm && c > 0u64 {
+                if sum.event_bitmaps.get_cloned_str(filter_ev) is .Some(bm) {
+                    global_bm.union_with(bm)
+                    if group_by_event {
+                        if !ev_bms.contains_str(filter_ev) { ev_bms.insert(filter_ev.clone(), bitmap.Roaring.new()) }
+                        if ev_bms.index_of_str_opt(filter_ev) is .Some(bi) {
+                            ev_bms.with_value_mut(bi) { dst => dst.union_with(bm) }
+                        }
+                    }
+                }
+            }
+        } else {
+            total_count += pm.row_count
+            if group_by_event {
+                let _ = sum.event_counts.for_each { ev, c =>
+                    ev_counts.insert(ev.clone(), (ev_counts.get_cloned_str(ev) ?? 0u64) + c)
+                }
+            }
+            if need_bm {
+                let _ = sum.event_bitmaps.for_each { ev, bm =>
+                    global_bm.union_with(bm)
+                    if group_by_event {
+                        if !ev_bms.contains_str(ev) { ev_bms.insert(ev.clone(), bitmap.Roaring.new()) }
+                        if ev_bms.index_of_str_opt(ev) is .Some(bi) {
+                            ev_bms.with_value_mut(bi) { dst => dst.union_with(bm) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..store.mem_rows.len() {
+        let r = store.mem_rows[i]
+        if has_ev_filter && r.event_name != filter_ev { continue }
+        total_count += 1u64
+        if group_by_event {
+            ev_counts.insert(r.event_name.clone(), (ev_counts.get_cloned_str(r.event_name) ?? 0u64) + 1u64)
+        }
+        if need_bm {
+            let c = store.people.canonical_readonly(r.person_id).to_u32()
+            let _ = global_bm.insert(c)
+            if group_by_event {
+                if !ev_bms.contains_str(r.event_name) { ev_bms.insert(r.event_name.clone(), bitmap.Roaring.new()) }
+                if ev_bms.index_of_str_opt(r.event_name) is .Some(bi) {
+                    ev_bms.with_value_mut(bi) { dst => let _ = dst.insert(c) }
+                }
+            }
+        }
+    }
+
+    let cols = Vec.new<str>()
+    for it in st.items { cols.push(expr_label(pq, it)) }
+    let rows_val = Vec.new<Vec<Val>>()
+    if !group_by_event {
+        let row = Vec.new<Val>()
+        for k in item_kinds {
+            if k == "count" { row.push(Val.Int { val: total_count.to_i64() }) }
+            else if k == "uniq" { row.push(Val.Int { val: global_bm.len().to_i64() }) }
+        }
+        rows_val.push(row)
+    } else {
+        let _ = ev_counts.for_each { ev, c =>
+            let row = Vec.new<Val>()
+            for k in item_kinds {
+                if k == "event" { row.push(Val.Str { val: ev.clone() }) }
+                else if k == "count" { row.push(Val.Int { val: c.to_i64() }) }
+                else if k == "uniq" {
+                    let u = match ev_bms.get_cloned_str(ev) { .Some(b) => b.len(), .None => 0u64 }
+                    row.push(Val.Int { val: u.to_i64() })
+                }
+            }
+            rows_val.push(row)
+        }
+    }
+
+    if st.order_by.len() == 1u64 {
+        let oi = st.order_by[0]
+        let sort_col = 0u64
+        for idx in 0..st.items.len() {
+            if st.items[idx].alias == expr_label(pq, SelectItem { expr: oi.expr, alias: "" }) || st.items[idx].expr == oi.expr {
+                sort_col = idx
+            }
+            match (pq.exprs[oi.expr], pq.exprs[st.items[idx].expr]) {
+                (Expr.Ident { name: on }, _) => {
+                    if st.items[idx].alias.lower() == on.lower() || cols[idx].lower() == on.lower() {
+                        sort_col = idx
+                    }
+                },
+                (Expr.Call { name: cn, distinct: _, args: _ }, Expr.Call { name: scn, distinct: _, args: _ }) => {
+                    if cn == scn { sort_col = idx }
+                },
+                _ => {},
+            }
+        }
+        rows_val.sort_by { a, b =>
+            let c = val_cmp(a[sort_col], b[sort_col])
+            if oi.desc {
+                if c == Ordering.Less { Ordering.Greater } else if c == Ordering.Greater { Ordering.Less } else { Ordering.Equal }
+            } else { c }
+        }
+    }
+
+    let lim = st.limit ?? MAX_RESULT_ROWS
+    let results_json = Vec.new<Vec<str>>()
+    for i in st.offset..rows_val.len() {
+        if results_json.len() >= lim { break }
+        let rv = rows_val[i]
+        let rj = Vec.with_capacity<str>(rv.len())
+        for j in 0..rv.len() { rj.push(rv[j].to_json()) }
+        results_json.push(rj)
+    }
+    let q_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+    .Some(QueryResult {
+        columns: cols,
+        results_json: results_json,
+        row_count: results_json.len(),
+        query_ms: q_ms,
+        fast_path: "summary_bitmap",
+    })
+}
+
+/// Vectorized dictionary-code fast path for:
+/// SELECT properties.<key>, count() [AS c] FROM events GROUP BY properties.<key> [ORDER BY ...] [LIMIT N]
+/// Reads ONLY the single individually zstd-compressed property column and counts straight
+/// into a compact Vec<u64> indexed by dictionary code (zero per-row string or hash ops!).
+priv fn try_prop_group_fast_path(
+    store: bloodgauge.columnar.ProjectStore,
+    pq: ParsedQuery,
+    t0: u64,
+) -> Option<QueryResult> needs { std.sys.Fs, std.sys.Clock } {
+    let st = pq.root
+    if st.from_table != "events" || st.where_expr.is_some() || st.having_expr.is_some() || st.distinct {
+        return .None
+    }
+    if !store.people.tombstoned.is_empty() || st.group_by.len() != 1u64 || st.items.len() != 2u64 {
+        return .None
+    }
+    let prop_key = match pq.exprs[st.group_by[0]] {
+        Expr.Prop { is_person, key } => {
+            if is_person { return .None } else { key.clone() }
+        },
+        _ => return .None,
+    }
+    let it0_is_prop = match pq.exprs[st.items[0].expr] {
+        Expr.Prop { is_person, key } => !is_person && key == prop_key,
+        _ => false,
+    }
+    let it1_is_count = match pq.exprs[st.items[1].expr] {
+        Expr.Call { name, distinct: _, args } => name == "count" && (args.is_empty() || match pq.exprs[args[0]] { Expr.Star => true, _ => false }),
+        _ => false,
+    }
+    if !it0_is_prop || !it1_is_count { return .None }
+
+    let counts = std.SecureMap.with_key<str, u64>(store.sip_key)
+    for pi in 0..store.parts.len() {
+        let pm = store.parts[pi]
+        let hdr = match (try bloodgauge.columnar.read_part_header(pm.path)) { .Ok(h) => h, .Err(_) => return .None }
+        let pcol_opt = bloodgauge.columnar.read_part_prop_column_at(pm.path, hdr, prop_key) catch { _ => return .None }
+        match pcol_opt {
+            .None => {
+                counts.insert("", (counts.get_cloned_str("") ?? 0u64) + pm.row_count)
+            },
+            .Some(pcol) => {
+                let dlen = pcol.strings.len()
+                let code_cnt = Vec.filled<u64>(dlen, 0u64)
+                let codes_v = pcol.codes.view_of()
+                for r in 0..codes_v.len {
+                    let c = codes_v[r].to_u64()
+                    if c < dlen { code_cnt[c] += 1u64 }
+                }
+                for ci in 0..dlen {
+                    let cc = code_cnt[ci]
+                    if cc == 0u64 { continue }
+                    let raw_v = pcol.strings[ci]
+                    let uv = if raw_v.is_empty() { "" } else { bloodgauge.columnar.unquote_prop_value(raw_v) }
+                    counts.insert(uv.clone(), (counts.get_cloned_str(uv) ?? 0u64) + cc)
+                }
+            },
+        }
+    }
+    for i in 0..store.mem_rows.len() {
+        let m = bloodgauge.columnar.parse_top_level_props(store.mem_rows[i].props_json, store.sip_key)
+        let uv = match m.get_cloned_str(prop_key) {
+            .Some(rv) => bloodgauge.columnar.unquote_prop_value(rv),
+            .None => "",
+        }
+        counts.insert(uv.clone(), (counts.get_cloned_str(uv) ?? 0u64) + 1u64)
+    }
+
+    let cols: Vec<str> = [expr_label(pq, st.items[0]), expr_label(pq, st.items[1])]
+    let rows_val = Vec.new<Vec<Val>>()
+    let _ = counts.for_each { k, v =>
+        rows_val.push([Val.Str { val: k.clone() }, Val.Int { val: v.to_i64() }])
+    }
+    if st.order_by.len() == 1u64 {
+        let oi = st.order_by[0]
+        let sort_col = 0u64
+        match pq.exprs[oi.expr] {
+            Expr.Ident { name: on } => {
+                if cols[1].lower() == on.lower() || st.items[1].alias.lower() == on.lower() { sort_col = 1u64 }
+            },
+            _ => {},
+        }
+        rows_val.sort_by { a, b =>
+            let c = val_cmp(a[sort_col], b[sort_col])
+            if oi.desc {
+                if c == Ordering.Less { Ordering.Greater } else if c == Ordering.Greater { Ordering.Less } else { Ordering.Equal }
+            } else { c }
+        }
+    }
+    let lim = st.limit ?? MAX_RESULT_ROWS
+    let results_json = Vec.new<Vec<str>>()
+    for i in st.offset..rows_val.len() {
+        if results_json.len() >= lim { break }
+        results_json.push([rows_val[i][0].to_json(), rows_val[i][1].to_json()])
+    }
+    let q_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+    .Some(QueryResult {
+        columns: cols,
+        results_json: results_json,
+        row_count: results_json.len(),
+        query_ms: q_ms,
+        fast_path: "dict_vectorized",
+    })
+}
+
+priv fn process_row(
+    row: RowCtx,
+    pq: ParsedQuery,
+    st: SelectStmt,
+    params: std.SecureMap<str, Val>,
+    cohort_map: std.SecureMap<str, bitmap.Roaring>,
+    now_ms: i64,
+    sip_key: std.crypto.SipKey,
+    is_agg: bool,
+    lim: u64,
+    agg_count: u64,
+    mut raw_rows: Vec<Vec<Val>>,
+    mut groups_idx: std.SecureMap<str, u64>,
+    mut group_keys_vals: Vec<Vec<Val>>,
+    mut group_aggs: Vec<Vec<AggState>>,
+) {
+    if st.where_expr is .Some(we) {
+        if !eval_expr(pq, we, row, params, cohort_map, now_ms, sip_key).as_bool() {
+            return
+        }
+    }
+    if !is_agg {
+        if raw_rows.len() >= lim + st.offset { return }
+        let out_r = Vec.with_capacity<Val>(st.items.len())
+        for it in st.items {
+            out_r.push(eval_expr(pq, it.expr, row, params, cohort_map, now_ms, sip_key))
+        }
+        raw_rows.push(out_r)
+    } else {
+        let gk_buf = std.bytes.Bytes.new()
+        let gk_vals = Vec.with_capacity<Val>(st.group_by.len())
+        for g in st.group_by {
+            let gv = eval_expr(pq, g, row, params, cohort_map, now_ms, sip_key)
+            gk_buf.push_str(gv.as_str())
+            gk_buf.push_byte(31u8)
+            gk_vals.push(gv)
+        }
+        let gk = gk_buf.to_str() catch { _ => "" }
+        let gi = match groups_idx.get_cloned_str(gk) {
+            .Some(existing) => existing,
+            .None => {
+                if group_keys_vals.len() >= MAX_GROUPS { return }
+                let ni = group_keys_vals.len()
+                groups_idx.insert(gk, ni)
+                group_keys_vals.push(gk_vals)
+                let asts = Vec.with_capacity<AggState>(agg_count)
+                for it in st.items {
+                    let ak = match pq.exprs[it.expr] {
+                        Expr.Call { name, distinct: _, args: _ } => name.clone(),
+                        _ => "any",
+                    }
+                    asts.push(AggState.new(ak, sip_key))
+                }
+                group_aggs.push(asts)
+                ni
+            },
+        }
+        for ii in 0..st.items.len() {
+            match pq.exprs[st.items[ii].expr] {
+                Expr.Call { name, distinct, args } => {
+                    if is_agg_func(name) {
+                        let avs = Vec.with_capacity<Val>(args.len())
+                        for a in args { avs.push(eval_expr(pq, a, row, params, cohort_map, now_ms, sip_key)) }
+                        group_aggs[gi][ii].update(avs.view_of(), distinct)
+                    } else {
+                        let v = eval_expr(pq, st.items[ii].expr, row, params, cohort_map, now_ms, sip_key)
+                        group_aggs[gi][ii].update([v], false)
+                    }
+                },
+                _ => {
+                    let v = eval_expr(pq, st.items[ii].expr, row, params, cohort_map, now_ms, sip_key)
+                    group_aggs[gi][ii].update([v], false)
+                },
+            }
+        }
+    }
+}
+
+/// Execute a HogQL query against a Bloodgauge v2 ProjectStore.
+pub fn run_hogql(
+    store: bloodgauge.columnar.ProjectStore,
+    sql: str,
+    params: std.SecureMap<str, Val>,
+    now_ms: i64,
+) -> QueryResult needs { std.sys.Fs, std.sys.Clock } fails { SqlError } {
+    let t0 = std.sys.Clock.now()
+    let pq = parse_query(sql)?
+
+    // Check BLK_SUMMARY fast path first (sub-millisecond over 1M-10M events!)
+    if try_summary_fast_path(store, pq, t0) is .Some(fast) {
+        return fast
+    }
+    // Check vectorized dictionary-code fast path for single-property GROUP BY
+    if try_prop_group_fast_path(store, pq, t0) is .Some(fast_p) {
+        return fast_p
+    }
+
+    // Load cohort bitmaps for IN COHORT expressions
+    let cohort_map = std.SecureMap.with_key<str, bitmap.Roaring>(store.sip_key)
+    let cohorts = bloodgauge.insights.load_cohorts(store)
+    for c in cohorts {
+        let bm = bloodgauge.insights.resolve_cohort_bitmap(store, c, now_ms)
+        cohort_map.insert(c.id.lower(), bm.clone())
+        cohort_map.insert(c.name.lower(), move bm)
+    }
+
+    let st = pq.root
+    let props_needed = Vec.new<str>()
+    for it in st.items { collect_props_needed(pq, it.expr, mut props_needed) }
+    if st.where_expr is .Some(we) { collect_props_needed(pq, we, mut props_needed) }
+    for g in st.group_by { collect_props_needed(pq, g, mut props_needed) }
+
+    let is_agg = !st.group_by.is_empty()
+    if !is_agg {
+        for it in st.items {
+            if expr_contains_agg(pq, it.expr) { is_agg = true; break }
+        }
+    }
+
+    let cols = Vec.new<str>()
+    for it in st.items { cols.push(expr_label(pq, it)) }
+
+    // Detect single equality event filter for dictionary pushdown!
+    let pushdown_event = ""
+    if st.where_expr is .Some(we) {
+        match pq.exprs[we] {
+            Expr.Binary { op, left, right } => {
+                if op == "=" {
+                    match (pq.exprs[left], pq.exprs[right]) {
+                        (Expr.Ident { name }, Expr.Str { val }) => {
+                            if name.lower() == "event" || name.lower() == "event_name" {
+                                pushdown_event = val.clone()
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    let raw_rows = Vec.new<Vec<Val>>()
+    let groups_idx = std.SecureMap.with_key<str, u64>(store.sip_key)
+    let group_keys_vals = Vec.new<Vec<Val>>()
+    let group_aggs = Vec.new<Vec<AggState>>()
+    let has_tombs = !store.people.tombstoned.is_empty()
+    let lim = st.limit ?? MAX_RESULT_ROWS
+
+    // Pre-find aggregate call specs in SELECT items
+    let agg_count = if is_agg { st.items.len() } else { 0u64 }
+
+    if st.from_table == "persons" {
+        let _ = store.people.person_distinct_ids.for_each { pid, dids =>
+            let canon = store.people.canonical_readonly(pid)
+            if store.people.is_tombstoned(canon) { return () }
+            let first_did = if dids.len() > 0u64 { dids[0].clone() } else { "" }
+            let pj = store.people.props.lookup(canon) ?? "{}"
+            process_row(
+                RowCtx {
+                    seq_id: canon.to_i64(),
+                    ts_ms: store.people.first_seen.lookup(canon) ?? 0i64,
+                    person_id: canon,
+                    event_name: "person",
+                    distinct_id: first_did,
+                    event_uuid: "",
+                    props_json: pj.clone(),
+                    props_map: .None,
+                    person_props_json: pj,
+                    person_props_map: .None,
+                    row_props: [],
+                },
+                pq, st, params, cohort_map, now_ms, store.sip_key, is_agg, lim, agg_count,
+                mut raw_rows, mut groups_idx, mut group_keys_vals, mut group_aggs,
+            )
+        }
+    } else {
+        // Scan memtable
+        for i in 0..store.mem_rows.len() {
+            if !is_agg && raw_rows.len() >= lim + st.offset { break }
+            let r = store.mem_rows[i]
+            if !pushdown_event.is_empty() && r.event_name != pushdown_event { continue }
+            let canon = store.people.canonical_readonly(r.person_id)
+            if has_tombs && store.people.is_tombstoned(canon) { continue }
+            let ppj = store.people.props.lookup(canon) ?? "{}"
+            process_row(
+                RowCtx {
+                    seq_id: r.seq_id,
+                    ts_ms: r.ts_ms,
+                    person_id: canon,
+                    event_name: r.event_name.clone(),
+                    distinct_id: r.distinct_id.clone(),
+                    event_uuid: r.event_uuid.clone(),
+                    props_json: r.props_json.clone(),
+                    props_map: .None,
+                    person_props_json: ppj,
+                    person_props_map: .None,
+                    row_props: [],
+                },
+                pq, st, params, cohort_map, now_ms, store.sip_key, is_agg, lim, agg_count,
+                mut raw_rows, mut groups_idx, mut group_keys_vals, mut group_aggs,
+            )
+        }
+        // Scan immutable v3 partitions reading ONLY needed property columns!
+        for pi in 0..store.parts.len() {
+            if !is_agg && raw_rows.len() >= lim + st.offset { break }
+            let pm = store.parts[pi]
+            let hdr = match (try bloodgauge.columnar.read_part_header(pm.path)) { .Ok(h) => h, .Err(_) => continue }
+            let ev_col = bloodgauge.columnar.read_part_event_col(pm.path, hdr) catch { _ => continue }
+            let push_code: Option<u32> = if !pushdown_event.is_empty() {
+                bloodgauge.insights.find_dict_code(ev_col, pushdown_event)
+            } else { .None }
+            if !pushdown_event.is_empty() && push_code.is_none() { continue }
+            let ts_col = bloodgauge.columnar.read_part_ts_col(pm.path, hdr) catch { _ => continue }
+            let pid_col = bloodgauge.columnar.read_part_person_col(pm.path, hdr) catch { _ => continue }
+            let did_col = bloodgauge.columnar.read_part_distinct_col(pm.path, hdr) catch { _ => continue }
+            // Read ONLY the individually zstd-compressed property columns referenced in the query!
+            let prop_cols = Vec.with_capacity<Option<bloodgauge.columnar.DecodedDictColumn>>(props_needed.len())
+            for pn in props_needed {
+                let pc = bloodgauge.columnar.read_part_prop_column_at(pm.path, hdr, pn) catch { _ => .None }
+                prop_cols.push(move pc)
+            }
+            for r_idx in 0..hdr.row_count {
+                if !is_agg && raw_rows.len() >= lim + st.offset { break }
+                if push_code is .Some(pc) && ev_col.codes[r_idx] != pc { continue }
+                let canon = store.people.canonical_readonly(pid_col[r_idx])
+                if has_tombs && store.people.is_tombstoned(canon) { continue }
+                let rp = Vec.with_capacity<(str, str)>(props_needed.len())
+                for ki in 0..props_needed.len() {
+                    let pv = match prop_cols[ki] {
+                        .Some(dcol) => bloodgauge.insights.prop_val_at(dcol, r_idx),
+                        .None => "",
+                    }
+                    rp.push((props_needed[ki].clone(), pv))
+                }
+                let ppj = store.people.props.lookup(canon) ?? "{}"
+                process_row(
+                    RowCtx {
+                        seq_id: (r_idx + 1u64).to_i64(),
+                        ts_ms: ts_col[r_idx],
+                        person_id: canon,
+                        event_name: ev_col.get(r_idx),
+                        distinct_id: did_col.get(r_idx),
+                        event_uuid: "",
+                        props_json: "{}",
+                        props_map: .None,
+                        person_props_json: ppj,
+                        person_props_map: .None,
+                        row_props: rp,
+                    },
+                    pq, st, params, cohort_map, now_ms, store.sip_key, is_agg, lim, agg_count,
+                    mut raw_rows, mut groups_idx, mut group_keys_vals, mut group_aggs,
+                )
+            }
+        }
+    }
+
+    let final_rows = if is_agg {
+        let out = Vec.with_capacity<Vec<Val>>(group_keys_vals.len())
+        if group_keys_vals.is_empty() && st.group_by.is_empty() {
+            let empty_r = Vec.with_capacity<Val>(st.items.len())
+            for it in st.items {
+                empty_r.push(AggState.new(match pq.exprs[it.expr] { Expr.Call { name, .. } => name.clone(), _ => "any" }, store.sip_key).finish(false, 0.5))
+            }
+            out.push(empty_r)
+        } else {
+            for gi in 0..group_keys_vals.len() {
+                let rv = Vec.with_capacity<Val>(st.items.len())
+                for ii in 0..st.items.len() {
+                    let (is_d, qp): (bool, f64) = match pq.exprs[st.items[ii].expr] {
+                        Expr.Call { name: _, distinct, args } => {
+                            let qv = if args.len() > 0u64 {
+                                match pq.exprs[args[0]] { Expr.Float { val } => val, _ => 0.5 }
+                            } else { 0.5 }
+                            (distinct, qv)
+                        },
+                        _ => (false, 0.5),
+                    }
+                    rv.push(group_aggs[gi][ii].finish(is_d, qp))
+                }
+                out.push(rv)
+            }
+        }
+        out
+    } else {
+        raw_rows
+    }
+
+    if st.order_by.len() == 1u64 {
+        let oi = st.order_by[0]
+        let sort_col = 0u64
+        for idx in 0..st.items.len() {
+            match pq.exprs[oi.expr] {
+                Expr.Ident { name: on } => {
+                    if cols[idx].lower() == on.lower() || st.items[idx].alias.lower() == on.lower() { sort_col = idx }
+                },
+                Expr.Int { val } => {
+                    if val >= 1i64 && val.to_u64() <= cols.len() { sort_col = (val - 1i64).to_u64() }
+                },
+                _ => {},
+            }
+        }
+        final_rows.sort_by { a, b =>
+            let c = val_cmp(a[sort_col], b[sort_col])
+            if oi.desc {
+                if c == Ordering.Less { Ordering.Greater } else if c == Ordering.Greater { Ordering.Less } else { Ordering.Equal }
+            } else { c }
+        }
+    }
+
+    let results_json = Vec.new<Vec<str>>()
+    for i in st.offset..final_rows.len() {
+        if results_json.len() >= lim { break }
+        let rv = final_rows[i]
+        let rj = Vec.with_capacity<str>(rv.len())
+        for j in 0..rv.len() { rj.push(rv[j].to_json()) }
+        results_json.push(rj)
+    }
+    let q_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+    QueryResult {
+        columns: cols,
+        results_json: results_json,
+        row_count: results_json.len(),
+        query_ms: q_ms,
+        fast_path: if !pushdown_event.is_empty() { "dict_pushdown" } else { "columnar_scan" },
+    }
+}

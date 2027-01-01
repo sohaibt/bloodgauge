@@ -1,0 +1,496 @@
+namespace bloodgauge.hogql
+
+/// Dynamically typed HogQL runtime value.
+pub enum Val {
+    Null
+    Bool { val: bool }
+    Int { val: i64 }
+    Float { val: f64 }
+    Str { val: str }
+}
+
+pub fn Val.is_null(v: Val) -> bool {
+    match v { Val.Null => true, _ => false }
+}
+
+pub fn Val.as_bool(v: Val) -> bool {
+    match v {
+        Val.Null => false,
+        Val.Bool { val } => val,
+        Val.Int { val } => val != 0i64,
+        Val.Float { val } => val != 0.0,
+        Val.Str { val } => !val.is_empty() && val != "0" && val.lower() != "false",
+    }
+}
+
+pub fn Val.as_i64(v: Val) -> i64 {
+    match v {
+        Val.Null => 0i64,
+        Val.Bool { val } => if val { 1i64 } else { 0i64 },
+        Val.Int { val } => val,
+        Val.Float { val } => val.to_i64(),
+        Val.Str { val } => std.num.parse_i64(val.trim()) catch { _ => 0i64 },
+    }
+}
+
+pub fn Val.as_f64(v: Val) -> f64 {
+    match v {
+        Val.Null => 0.0,
+        Val.Bool { val } => if val { 1.0 } else { 0.0 },
+        Val.Int { val } => val.to_f64(),
+        Val.Float { val } => val,
+        Val.Str { val } => std.num.parse_f64(val.trim()) catch { _ => 0.0 },
+    }
+}
+
+pub fn Val.as_str(v: Val) -> str {
+    match v {
+        Val.Null => "",
+        Val.Bool { val } => if val { "true" } else { "false" },
+        Val.Int { val } => "${val}",
+        Val.Float { val } => "${val}",
+        Val.Str { val } => val.clone(),
+    }
+}
+
+pub fn Val.to_json(v: Val) -> str {
+    match v {
+        Val.Null => "null",
+        Val.Bool { val } => if val { "true" } else { "false" },
+        Val.Int { val } => "${val}",
+        Val.Float { val } => "${val}",
+        Val.Str { val } => {
+            let out = std.bytes.Bytes.new()
+            std.json.push_str_with(mut out, val, std.json.PutStrOptions {})
+            out.to_str() catch { _ => "\"\"" }
+        },
+    }
+}
+
+pub fn val_cmp(a: Val, b: Val) -> Ordering {
+    match (a, b) {
+        (Val.Null, Val.Null) => Ordering.Equal,
+        (Val.Null, _) => Ordering.Less,
+        (_, Val.Null) => Ordering.Greater,
+        (Val.Int { val: x }, Val.Int { val: y }) => if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { Ordering.Equal },
+        (Val.Float { val: x }, Val.Float { val: y }) => if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { Ordering.Equal },
+        (Val.Int { val: x }, Val.Float { val: y }) => {
+            let xf = x.to_f64()
+            if xf < y { Ordering.Less } else if xf > y { Ordering.Greater } else { Ordering.Equal }
+        },
+        (Val.Float { val: x }, Val.Int { val: y }) => {
+            let yf = y.to_f64()
+            if x < yf { Ordering.Less } else if x > yf { Ordering.Greater } else { Ordering.Equal }
+        },
+        (Val.Bool { val: x }, Val.Bool { val: y }) => if x == y { Ordering.Equal } else if !x { Ordering.Less } else { Ordering.Greater },
+        _ => {
+            let sa = a.as_str()
+            let sb = b.as_str()
+            if sa < sb { Ordering.Less } else if sa > sb { Ordering.Greater } else { Ordering.Equal }
+        },
+    }
+}
+
+pub fn val_eq(a: Val, b: Val) -> bool {
+    match (a, b) {
+        (Val.Null, Val.Null) => true,
+        (Val.Null, _) => false,
+        (_, Val.Null) => false,
+        _ => val_cmp(a, b) == Ordering.Equal,
+    }
+}
+
+/// Wildcard SQL LIKE matching supporting '%' and '_'.
+pub fn sql_like(text: str, pattern: str, case_insensitive: bool) -> bool {
+    let ts = if case_insensitive { text.lower() } else { text.clone() }
+    let ps = if case_insensitive { pattern.lower() } else { pattern.clone() }
+    let tb = std.bytes.of_str(ts).view_of()
+    let pb = std.bytes.of_str(ps).view_of()
+    let ti = 0u64
+    let pi = 0u64
+    let star_pi: Option<u64> = .None
+    let star_ti = 0u64
+    while ti < tb.len {
+        if pi < pb.len && (pb[pi] == 95u8 || pb[pi] == tb[ti]) {
+            ti += 1u64
+            pi += 1u64
+        } else if pi < pb.len && pb[pi] == 37u8 {
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi += 1u64
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1u64
+            star_ti += 1u64
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pb.len && pb[pi] == 37u8 {
+        pi += 1u64
+    }
+    pi == pb.len
+}
+
+priv fn pad2(n: i64) -> str {
+    if n < 10i64 { "0${n}" } else { "${n}" }
+}
+
+priv fn ts_ms_to_date_str(ts_ms: i64) -> str {
+    let ymd = bloodgauge.insights.ymd_from_ms(ts_ms)
+    let y = ymd / 10000i64
+    let m = (ymd / 100i64) % 100i64
+    let d = ymd % 100i64
+    "${y}-${pad2(m)}-${pad2(d)}"
+}
+
+priv fn ts_ms_to_datetime_str(ts_ms: i64) -> str {
+    let secs = if ts_ms < 0i64 { 0i64 } else { ts_ms / 1000i64 }
+    let sod = secs % 86400i64
+    let hh = sod / 3600i64
+    let mm = (sod % 3600i64) / 60i64
+    let ss = sod % 60i64
+    "${ts_ms_to_date_str(ts_ms)} ${pad2(hh)}:${pad2(mm)}:${pad2(ss)}"
+}
+
+priv fn start_of_day_ms(ts_ms: i64) -> i64 {
+    let d = bloodgauge.insights.day_idx_from_ms(ts_ms)
+    d * 86_400_000i64
+}
+
+priv fn start_of_month_ms(ts_ms: i64) -> i64 {
+    let ymd = bloodgauge.insights.ymd_from_ms(ts_ms)
+    let first = (ymd / 100i64) * 100i64 + 1i64
+    bloodgauge.insights.days_from_ymd(first) * 86_400_000i64
+}
+
+priv fn start_of_quarter_ms(ts_ms: i64) -> i64 {
+    let ymd = bloodgauge.insights.ymd_from_ms(ts_ms)
+    let y = ymd / 10000i64
+    let m = (ymd / 100i64) % 100i64
+    let qm = ((m - 1i64) / 3i64) * 3i64 + 1i64
+    bloodgauge.insights.days_from_ymd(y * 10000i64 + qm * 100i64 + 1i64) * 86_400_000i64
+}
+
+priv fn start_of_year_ms(ts_ms: i64) -> i64 {
+    let y = bloodgauge.insights.ymd_from_ms(ts_ms) / 10000i64
+    bloodgauge.insights.days_from_ymd(y * 10000i64 + 101i64) * 86_400_000i64
+}
+
+priv fn parse_arg_ts_ms(v: Val) -> i64 {
+    match v {
+        Val.Int { val } => if val < 100_000_000_000i64 { val * 1000i64 } else { val },
+        Val.Float { val } => {
+            let i = val.to_i64()
+            if i < 100_000_000_000i64 { i * 1000i64 } else { i }
+        },
+        Val.Str { val } => {
+            let t = std.time.parse_rfc3339(val) catch {
+                _ => return std.num.parse_i64(val) catch { _ => 0i64 }
+            }
+            t.ns / 1_000_000i64
+        },
+        _ => 0i64,
+    }
+}
+
+/// Returns true if the lowercase function name is an aggregate function.
+pub fn is_agg_func(name: str) -> bool {
+    name == "count" || name == "countif" || name == "countdistinct"
+        || name == "sum" || name == "sumif"
+        || name == "avg" || name == "avgif"
+        || name == "min" || name == "minif"
+        || name == "max" || name == "maxif"
+        || name == "uniq" || name == "uniqexact" || name == "uniqhll12" || name == "uniqcombined" || name == "uniqif"
+        || name == "argmax" || name == "argmin"
+        || name == "quantile" || name == "quantileexact" || name == "median"
+        || name == "any" || name == "anylast"
+        || name == "stddevpop" || name == "stddevsamp" || name == "varpop"
+        || name == "grouparray" || name == "topk"
+}
+
+/// Evaluate scalar HogQL/ClickHouse functions (~80+ scalar functions).
+pub fn eval_scalar_func(name: str, args: [Val], now_ms: i64, sip_key: std.crypto.SipKey) -> Val {
+    let a0 = if args.len > 0u64 { args[0] } else { Val.Null }
+    let a1 = if args.len > 1u64 { args[1] } else { Val.Null }
+    let a2 = if args.len > 2u64 { args[2] } else { Val.Null }
+
+    match name {
+        // Date & Time
+        "now" => Val.Int { val: now_ms / 1000i64 },
+        "today" => Val.Str { val: ts_ms_to_date_str(now_ms) },
+        "yesterday" => Val.Str { val: ts_ms_to_date_str(now_ms - 86_400_000i64) },
+        "todate" => Val.Str { val: ts_ms_to_date_str(parse_arg_ts_ms(a0)) },
+        "todatetime" => Val.Str { val: ts_ms_to_datetime_str(parse_arg_ts_ms(a0)) },
+        "tounixtimestamp" => Val.Int { val: parse_arg_ts_ms(a0) / 1000i64 },
+        "fromunixtimestamp" => Val.Str { val: ts_ms_to_datetime_str(a0.as_i64() * 1000i64) },
+        "tostartofsecond" => {
+            let ms = parse_arg_ts_ms(a0)
+            Val.Int { val: ms / 1000i64 }
+        },
+        "tostartofminute" => Val.Int { val: (parse_arg_ts_ms(a0) / 60_000i64) * 60i64 },
+        "tostartoffiveminutes" => Val.Int { val: (parse_arg_ts_ms(a0) / 300_000i64) * 300i64 },
+        "tostartoftenminutes" => Val.Int { val: (parse_arg_ts_ms(a0) / 600_000i64) * 600i64 },
+        "tostartoffifteenminutes" => Val.Int { val: (parse_arg_ts_ms(a0) / 900_000i64) * 900i64 },
+        "tostartofhour" => Val.Int { val: (parse_arg_ts_ms(a0) / 3_600_000i64) * 3600i64 },
+        "tostartofday" => Val.Str { val: ts_ms_to_date_str(start_of_day_ms(parse_arg_ts_ms(a0))) },
+        "tostartofweek" => {
+            let d = bloodgauge.insights.day_idx_from_ms(parse_arg_ts_ms(a0))
+            // 1970-01-01 was Thursday (dow=3 from Monday=0)
+            let dow = (d + 3i64) % 7i64
+            Val.Str { val: ts_ms_to_date_str((d - dow) * 86_400_000i64) }
+        },
+        "tostartofmonth" => Val.Str { val: ts_ms_to_date_str(start_of_month_ms(parse_arg_ts_ms(a0))) },
+        "tostartofquarter" => Val.Str { val: ts_ms_to_date_str(start_of_quarter_ms(parse_arg_ts_ms(a0))) },
+        "tostartofyear" => Val.Str { val: ts_ms_to_date_str(start_of_year_ms(parse_arg_ts_ms(a0))) },
+        "toyear" => Val.Int { val: bloodgauge.insights.ymd_from_ms(parse_arg_ts_ms(a0)) / 10000i64 },
+        "tomonth" => Val.Int { val: (bloodgauge.insights.ymd_from_ms(parse_arg_ts_ms(a0)) / 100i64) % 100i64 },
+        "todayofmonth" => Val.Int { val: bloodgauge.insights.ymd_from_ms(parse_arg_ts_ms(a0)) % 100i64 },
+        "todayofweek" => {
+            let d = bloodgauge.insights.day_idx_from_ms(parse_arg_ts_ms(a0))
+            Val.Int { val: ((d + 3i64) % 7i64) + 1i64 }
+        },
+        "tohour" => Val.Int { val: ((parse_arg_ts_ms(a0) / 1000i64) % 86400i64) / 3600i64 },
+        "tominute" => Val.Int { val: ((parse_arg_ts_ms(a0) / 1000i64) % 3600i64) / 60i64 },
+        "tosecond" => Val.Int { val: (parse_arg_ts_ms(a0) / 1000i64) % 60i64 },
+        "toyyyymm" => Val.Int { val: bloodgauge.insights.ymd_from_ms(parse_arg_ts_ms(a0)) / 100i64 },
+        "toyyyymmdd" => Val.Int { val: bloodgauge.insights.ymd_from_ms(parse_arg_ts_ms(a0)) },
+        "datediff" => {
+            let unit = a0.as_str().lower()
+            let t1 = parse_arg_ts_ms(a1)
+            let t2 = parse_arg_ts_ms(a2)
+            let diff_s = (t2 - t1) / 1000i64
+            if unit.starts_with("day") { Val.Int { val: diff_s / 86400i64 } }
+            else if unit.starts_with("hour") { Val.Int { val: diff_s / 3600i64 } }
+            else if unit.starts_with("minute") { Val.Int { val: diff_s / 60i64 } }
+            else if unit.starts_with("week") { Val.Int { val: diff_s / 604800i64 } }
+            else if unit.starts_with("month") { Val.Int { val: diff_s / 2592000i64 } }
+            else if unit.starts_with("year") { Val.Int { val: diff_s / 31536000i64 } }
+            else { Val.Int { val: diff_s } }
+        },
+        "datetrunc" => {
+            let unit = a0.as_str().lower()
+            let ms = parse_arg_ts_ms(a1)
+            if unit.starts_with("hour") { Val.Int { val: (ms / 3_600_000i64) * 3600i64 } }
+            else if unit.starts_with("day") { Val.Str { val: ts_ms_to_date_str(start_of_day_ms(ms)) } }
+            else if unit.starts_with("month") { Val.Str { val: ts_ms_to_date_str(start_of_month_ms(ms)) } }
+            else if unit.starts_with("year") { Val.Str { val: ts_ms_to_date_str(start_of_year_ms(ms)) } }
+            else if unit.starts_with("week") {
+                let d = bloodgauge.insights.day_idx_from_ms(ms)
+                let dow = (d + 3i64) % 7i64
+                Val.Str { val: ts_ms_to_date_str((d - dow) * 86_400_000i64) }
+            } else { Val.Str { val: ts_ms_to_datetime_str(ms) } }
+        },
+        "tointervalday" => Val.Int { val: a0.as_i64() * 86400i64 },
+        "tointervalhour" => Val.Int { val: a0.as_i64() * 3600i64 },
+        "tointervalminute" => Val.Int { val: a0.as_i64() * 60i64 },
+        "tointervalsecond" => Val.Int { val: a0.as_i64() },
+        "tointervalweek" => Val.Int { val: a0.as_i64() * 604800i64 },
+        "tointervalmonth" => Val.Int { val: a0.as_i64() * 2592000i64 },
+        "dateadd" => {
+            let unit = a0.as_str().lower()
+            let amt = a1.as_i64()
+            let ms = parse_arg_ts_ms(a2)
+            let mult = if unit.starts_with("day") { 86_400_000i64 }
+                else if unit.starts_with("hour") { 3_600_000i64 }
+                else if unit.starts_with("minute") { 60_000i64 }
+                else if unit.starts_with("week") { 604_800_000i64 }
+                else { 1_000i64 }
+            Val.Int { val: (ms + amt * mult) / 1000i64 }
+        },
+        "datesub" => {
+            let unit = a0.as_str().lower()
+            let amt = a1.as_i64()
+            let ms = parse_arg_ts_ms(a2)
+            let mult = if unit.starts_with("day") { 86_400_000i64 }
+                else if unit.starts_with("hour") { 3_600_000i64 }
+                else if unit.starts_with("minute") { 60_000i64 }
+                else if unit.starts_with("week") { 604_800_000i64 }
+                else { 1_000i64 }
+            Val.Int { val: (ms - amt * mult) / 1000i64 }
+        },
+        "formatdatetime" => Val.Str { val: ts_ms_to_datetime_str(parse_arg_ts_ms(a0)) },
+
+        // Strings
+        "lower" => Val.Str { val: a0.as_str().lower() },
+        "upper" => Val.Str { val: a0.as_str().upper() },
+        "length" => Val.Int { val: a0.as_str().len().to_i64() },
+        "len" => Val.Int { val: a0.as_str().len().to_i64() },
+        "empty" => Val.Bool { val: a0.is_null() || a0.as_str().is_empty() },
+        "notempty" => Val.Bool { val: !a0.is_null() && !a0.as_str().is_empty() },
+        "concat" => {
+            let out = std.bytes.Bytes.new()
+            for i in 0..args.len { out.push_str(args[i].as_str()) }
+            Val.Str { val: out.to_str() catch { _ => "" } }
+        },
+        "trim" => Val.Str { val: a0.as_str().trim().clone() },
+        "ltrim" => Val.Str { val: a0.as_str().trim().clone() },
+        "rtrim" => Val.Str { val: a0.as_str().trim().clone() },
+        "trimleft" => Val.Str { val: a0.as_str().trim().clone() },
+        "trimright" => Val.Str { val: a0.as_str().trim().clone() },
+        "startswith" => Val.Bool { val: a0.as_str().starts_with(a1.as_str()) },
+        "endswith" => Val.Bool { val: a0.as_str().ends_with(a1.as_str()) },
+        "position" => {
+            let pos = a0.as_str().find(a1.as_str()) catch { _ => return Val.Int { val: 0i64 } }
+            Val.Int { val: (pos + 1u64).to_i64() }
+        },
+        "positioncaseinsensitive" => {
+            let pos = a0.as_str().lower().find(a1.as_str().lower()) catch { _ => return Val.Int { val: 0i64 } }
+            Val.Int { val: (pos + 1u64).to_i64() }
+        },
+        "substring" => {
+            let s = a0.as_str()
+            let off = if a1.as_i64() <= 1i64 { 0u64 } else { (a1.as_i64() - 1i64).to_u64() }
+            if off >= s.len() { return Val.Str { val: "" } }
+            let take = if args.len >= 3u64 { a2.as_i64().to_u64() } else { s.len() - off }
+            let end = if off + take < s.len() { off + take } else { s.len() }
+            Val.Str { val: s[off..end].clone() }
+        },
+        "substr" => {
+            let s = a0.as_str()
+            let off = if a1.as_i64() <= 1i64 { 0u64 } else { (a1.as_i64() - 1i64).to_u64() }
+            if off >= s.len() { return Val.Str { val: "" } }
+            let take = if args.len >= 3u64 { a2.as_i64().to_u64() } else { s.len() - off }
+            let end = if off + take < s.len() { off + take } else { s.len() }
+            Val.Str { val: s[off..end].clone() }
+        },
+        "left" => {
+            let s = a0.as_str()
+            let n = if a1.as_i64() < 0i64 { 0u64 } else { a1.as_i64().to_u64() }
+            let end = if n < s.len() { n } else { s.len() }
+            Val.Str { val: s[0..end].clone() }
+        },
+        "right" => {
+            let s = a0.as_str()
+            let n = if a1.as_i64() < 0i64 { 0u64 } else { a1.as_i64().to_u64() }
+            let start = if n >= s.len() { 0u64 } else { s.len() - n }
+            Val.Str { val: s[start..s.len()].clone() }
+        },
+        "replaceall" => Val.Str { val: a0.as_str().replace(a1.as_str(), a2.as_str()) },
+        "replaceone" => Val.Str { val: a0.as_str().replace(a1.as_str(), a2.as_str()) },
+        "like" => Val.Bool { val: sql_like(a0.as_str(), a1.as_str(), false) },
+        "ilike" => Val.Bool { val: sql_like(a0.as_str(), a1.as_str(), true) },
+        "match" => Val.Bool { val: a0.as_str().contains(a1.as_str()) },
+        "splitbychar" => {
+            let parts = a1.as_str().split(a0.as_str())
+            Val.Str { val: std.json.encode(parts) }
+        },
+        "splitbystring" => {
+            let parts = a1.as_str().split(a0.as_str())
+            Val.Str { val: std.json.encode(parts) }
+        },
+        "tostring" => Val.Str { val: a0.as_str() },
+        "repeat" => {
+            let s = a0.as_str()
+            let n = if a1.as_i64() < 0i64 { 0u64 } else if a1.as_i64() > 64i64 { 64u64 } else { a1.as_i64().to_u64() }
+            let out = std.bytes.Bytes.new()
+            for _i in 0..n { out.push_str(s) }
+            Val.Str { val: out.to_str() catch { _ => "" } }
+        },
+
+        // Conditional & Null
+        "if" => if a0.as_bool() { a1 } else { a2 },
+        "multiif" => {
+            let i = 0u64
+            while i + 1u64 < args.len {
+                if args[i].as_bool() {
+                    return args[i + 1u64].clone()
+                }
+                i += 2u64
+            }
+            if args.len % 2u64 == 1u64 { args[args.len - 1u64].clone() } else { Val.Null }
+        },
+        "coalesce" => {
+            for i in 0..args.len {
+                if !args[i].is_null() { return args[i].clone() }
+            }
+            Val.Null
+        },
+        "ifnull" => if a0.is_null() { a1 } else { a0 },
+        "nullif" => if val_eq(a0, a1) { Val.Null } else { a0 },
+        "isnull" => Val.Bool { val: a0.is_null() },
+        "isnotnull" => Val.Bool { val: !a0.is_null() },
+        "assumenotnull" => a0,
+
+        // Type & Math
+        "toint" => Val.Int { val: a0.as_i64() },
+        "toint64" => Val.Int { val: a0.as_i64() },
+        "touint64" => Val.Int { val: if a0.as_i64() < 0i64 { 0i64 } else { a0.as_i64() } },
+        "tofloat" => Val.Float { val: a0.as_f64() },
+        "tofloat64" => Val.Float { val: a0.as_f64() },
+        "round" => Val.Float { val: a0.as_f64().round() },
+        "floor" => Val.Float { val: a0.as_f64().floor() },
+        "ceil" => Val.Float { val: a0.as_f64().ceil() },
+        "ceiling" => Val.Float { val: a0.as_f64().ceil() },
+        "abs" => {
+            let x = a0.as_f64()
+            Val.Float { val: if x < 0.0 { -x } else { x } }
+        },
+        "sqrt" => Val.Float { val: a0.as_f64().sqrt() },
+        "greatest" => {
+            let best = a0.clone()
+            for i in 1..args.len {
+                if val_cmp(args[i], best) == Ordering.Greater { best = args[i].clone() }
+            }
+            best
+        },
+        "least" => {
+            let best = a0.clone()
+            for i in 1..args.len {
+                if val_cmp(args[i], best) == Ordering.Less { best = args[i].clone() }
+            }
+            best
+        },
+        "intdiv" => {
+            let d = a1.as_i64()
+            if d == 0i64 { Val.Int { val: 0i64 } } else { Val.Int { val: a0.as_i64() / d } }
+        },
+        "modulo" => {
+            let d = a1.as_i64()
+            if d == 0i64 { Val.Int { val: 0i64 } } else { Val.Int { val: a0.as_i64() % d } }
+        },
+
+        // JSON
+        "jsonextractstring" => {
+            let m = bloodgauge.columnar.parse_top_level_props(a0.as_str(), sip_key)
+            match m.get_cloned_str(a1.as_str()) {
+                .Some(rv) => Val.Str { val: bloodgauge.columnar.unquote_prop_value(rv) },
+                .None => Val.Str { val: "" },
+            }
+        },
+        "jsonextractint" => {
+            let m = bloodgauge.columnar.parse_top_level_props(a0.as_str(), sip_key)
+            match m.get_cloned_str(a1.as_str()) {
+                .Some(rv) => Val.Int { val: std.num.parse_i64(bloodgauge.columnar.unquote_prop_value(rv)) catch { _ => 0i64 } },
+                .None => Val.Int { val: 0i64 },
+            }
+        },
+        "jsonextractfloat" => {
+            let m = bloodgauge.columnar.parse_top_level_props(a0.as_str(), sip_key)
+            match m.get_cloned_str(a1.as_str()) {
+                .Some(rv) => Val.Float { val: std.num.parse_f64(bloodgauge.columnar.unquote_prop_value(rv)) catch { _ => 0.0 } },
+                .None => Val.Float { val: 0.0 },
+            }
+        },
+        "jsonextractbool" => {
+            let m = bloodgauge.columnar.parse_top_level_props(a0.as_str(), sip_key)
+            match m.get_cloned_str(a1.as_str()) {
+                .Some(rv) => Val.Bool { val: bloodgauge.columnar.unquote_prop_value(rv).lower() == "true" },
+                .None => Val.Bool { val: false },
+            }
+        },
+        "jsonextractraw" => {
+            let m = bloodgauge.columnar.parse_top_level_props(a0.as_str(), sip_key)
+            match m.get_cloned_str(a1.as_str()) {
+                .Some(rv) => Val.Str { val: rv },
+                .None => Val.Str { val: "" },
+            }
+        },
+        "jsonhas" => {
+            let m = bloodgauge.columnar.parse_top_level_props(a0.as_str(), sip_key)
+            Val.Bool { val: m.contains_str(a1.as_str()) }
+        },
+
+        _ => Val.Null,
+    }
+}

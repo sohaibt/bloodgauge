@@ -1,0 +1,98 @@
+namespace bloodgauge.insights
+
+/// Compute exact day/week/month cohort retention using per-period Roaring bitmaps.
+/// Bounded memory even at 400k+ users / 5M+ events.
+pub fn run_retention(store: bloodgauge.columnar.ProjectStore, req: RetentionRequest, now_ms: i64) -> RetentionResult needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let unit = (req.unit ?? "day").lower()
+    let periods = if (req.periods ?? 6u64) == 0u64 { 6u64 } else if (req.periods ?? 6u64) > 30u64 { 30u64 } else { req.periods ?? 6u64 }
+    let unit_days = if unit == "week" { 7i64 } else if unit == "month" { 30i64 } else { 1i64 }
+    let today_ymd = ymd_from_ms(now_ms)
+    let total_days = periods.to_i64() * unit_days
+    let start_ymd = add_days_ymd(today_ymd, -(total_days - 1i64))
+    let start_day_idx = days_from_ymd(start_ymd)
+    let start_ms = start_day_idx * 86_400_000i64
+    let end_ms = (days_from_ymd(today_ymd) + 1i64) * 86_400_000i64 - 1i64
+
+    let start_bms = Vec.with_capacity<bitmap.Roaring>(periods)
+    let ret_bms = Vec.with_capacity<bitmap.Roaring>(periods)
+    for _p in 0..periods {
+        start_bms.push(bitmap.Roaring.new())
+        ret_bms.push(bitmap.Roaring.new())
+    }
+    let has_tombs = !store.people.tombstoned.is_empty()
+
+    // 1. Memtable
+    for i in 0..store.mem_rows.len() {
+        let r = store.mem_rows[i]
+        if r.ts_ms < start_ms || r.ts_ms > end_ms { continue }
+        let is_s = r.event_name == req.start_event
+        let is_r = r.event_name == req.return_event
+        if !is_s && !is_r { continue }
+        let canon = store.people.canonical_readonly(r.person_id)
+        if has_tombs && store.people.is_tombstoned(canon) { continue }
+        let diff = day_idx_from_ms(r.ts_ms) - start_day_idx
+        if diff < 0i64 { continue }
+        let pi = (diff / unit_days).to_u64()
+        if pi >= periods { continue }
+        if is_s { let _ = start_bms[pi].insert(canon.to_u32()) }
+        if is_r { let _ = ret_bms[pi].insert(canon.to_u32()) }
+    }
+
+    // 2. Columnar partitions (min/max ts pruned + dict code pushdown)
+    for idx in 0..store.parts.len() {
+        let pm = store.parts[idx]
+        if pm.max_ts_ms < start_ms || pm.min_ts_ms > end_ms { continue }
+        let hdr = match (try bloodgauge.columnar.read_part_header(pm.path)) { .Ok(h) => h, .Err(_) => continue }
+        let ev_col = bloodgauge.columnar.read_part_event_col(pm.path, hdr) catch { _ => continue }
+        let s_code = find_dict_code(ev_col, req.start_event)
+        let r_code = find_dict_code(ev_col, req.return_event)
+        if s_code.is_none() && r_code.is_none() { continue }
+        let ts_col = bloodgauge.columnar.read_part_ts_col(pm.path, hdr) catch { _ => continue }
+        let pid_col = bloodgauge.columnar.read_part_person_col(pm.path, hdr) catch { _ => continue }
+        for row in 0..hdr.row_count {
+            let code = ev_col.codes[row]
+            let is_s = match s_code { .Some(c) => code == c, .None => false }
+            let is_r = match r_code { .Some(c) => code == c, .None => false }
+            if !is_s && !is_r { continue }
+            let t = ts_col[row]
+            if t < start_ms || t > end_ms { continue }
+            let canon = store.people.canonical_readonly(pid_col[row])
+            if has_tombs && store.people.is_tombstoned(canon) { continue }
+            let diff = day_idx_from_ms(t) - start_day_idx
+            if diff < 0i64 { continue }
+            let pi = (diff / unit_days).to_u64()
+            if pi >= periods { continue }
+            if is_s { let _ = start_bms[pi].insert(canon.to_u32()) }
+            if is_r { let _ = ret_bms[pi].insert(canon.to_u32()) }
+        }
+    }
+
+    let rows = Vec.with_capacity<RetentionRow>(periods)
+    for c in 0..periods {
+        let cohort_ymd = add_days_ymd(start_ymd, c.to_i64() * unit_days)
+        let csize = start_bms[c].len()
+        let retained = Vec.new<u64>()
+        let pct = Vec.new<f64>()
+        for offset in 0..(periods - c) {
+            let r_cnt = if offset == 0u64 {
+                csize
+            } else {
+                bitmap.Roaring.intersection_count(start_bms[c], ret_bms[c + offset])
+            }
+            retained.push(r_cnt)
+            let p = if csize > 0u64 { (r_cnt.to_f64() * 100.0) / csize.to_f64() } else { 0.0 }
+            pct.push(p)
+        }
+        rows.push(RetentionRow { cohort_ymd: cohort_ymd, cohort_size: csize, retained: retained, pct: pct })
+    }
+    let q_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+    RetentionResult {
+        start_event: req.start_event.clone(),
+        return_event: req.return_event.clone(),
+        periods: periods,
+        unit: unit,
+        rows: rows,
+        query_ms: q_ms,
+    }
+}

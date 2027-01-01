@@ -1,0 +1,203 @@
+namespace bloodgauge.insights
+
+priv fn bucket_for_ts(ts_ms: i64, start_day_idx: i64, interval: str, buckets: u64) -> Option<u64> {
+    let d_idx = day_idx_from_ms(ts_ms)
+    let diff = d_idx - start_day_idx
+    if diff < 0i64 { return .None }
+    let bi = if interval == "week" {
+        (diff / 7i64).to_u64()
+    } else if interval == "month" {
+        (diff / 30i64).to_u64()
+    } else {
+        diff.to_u64()
+    }
+    if bi >= buckets { .None } else { .Some(bi) }
+}
+
+/// Run exact TrendsQuery with optional breakdown AND period-over-period comparison.
+pub fn run_trends(store: bloodgauge.columnar.ProjectStore, req: TrendsRequest, now_ms: i64) -> TrendsResult needs { std.sys.Fs, std.sys.Clock } fails { InsightError } {
+    let t0 = std.sys.Clock.now()
+    let days = if (req.days ?? 7u64) == 0u64 { 7u64 } else if (req.days ?? 7u64) > 365u64 { 365u64 } else { req.days ?? 7u64 }
+    let interval = (req.interval ?? "day").lower()
+    let math = (req.math ?? "total").lower()
+    let want_unique = math == "dau" || math == "wau" || math == "mau" || math == "unique" || math == "uniq"
+    let compare = req.compare ?? false
+    let bd_prop = req.breakdown_prop ?? ""
+    let has_bd = !bd_prop.is_empty()
+
+    let today_ymd = ymd_from_ms(now_ms)
+    let start_ymd = add_days_ymd(today_ymd, -(days.to_i64() - 1i64))
+    let start_day_idx = days_from_ymd(start_ymd)
+    let start_ms = start_day_idx * 86_400_000i64
+    let prev_start_day_idx = start_day_idx - days.to_i64()
+    let prev_start_ms = prev_start_day_idx * 86_400_000i64
+    let scan_start_ms = if compare { prev_start_ms } else { start_ms }
+    let end_ms = (days_from_ymd(today_ymd) + 1i64) * 86_400_000i64 - 1i64
+
+    let n_buckets = if interval == "week" {
+        ((days + 6u64) / 7u64)
+    } else if interval == "month" {
+        ((days + 29u64) / 30u64)
+    } else {
+        days
+    }
+
+    let labels = Vec.with_capacity<i64>(n_buckets)
+    for b in 0..n_buckets {
+        let step_days = if interval == "week" { (b * 7u64).to_i64() } else if interval == "month" { (b * 30u64).to_i64() } else { b.to_i64() }
+        labels.push(add_days_ymd(start_ymd, step_days))
+    }
+
+    let cur_counts = Vec.filled<u64>(n_buckets, 0u64)
+    let prev_counts = Vec.filled<u64>(n_buckets, 0u64)
+    let cur_bms = Vec.with_capacity<bitmap.Roaring>(n_buckets)
+    let prev_bms = Vec.with_capacity<bitmap.Roaring>(n_buckets)
+    for _b in 0..n_buckets {
+        cur_bms.push(bitmap.Roaring.new())
+        prev_bms.push(bitmap.Roaring.new())
+    }
+    let bd_map = std.SecureMap.with_key<str, Vec<u64>>(store.sip_key)
+
+    // Helper: process one row
+    let filter_ev = !req.event_name.is_empty() && req.event_name != "*"
+
+    // 1. Memtable
+    for i in 0..store.mem_rows.len() {
+        let r = store.mem_rows[i]
+        if r.ts_ms < scan_start_ms || r.ts_ms > end_ms { continue }
+        let canon = store.people.canonical_readonly(r.person_id)
+        if store.people.is_tombstoned(canon) { continue }
+        if filter_ev && r.event_name != req.event_name { continue }
+        let is_cur = r.ts_ms >= start_ms
+        let bi_opt = bucket_for_ts(r.ts_ms, if is_cur { start_day_idx } else { prev_start_day_idx }, interval, n_buckets)
+        let .Some(bi) = bi_opt else { continue }
+        if is_cur {
+            cur_counts[bi] += 1u64
+            if want_unique { let _ = cur_bms[bi].insert(canon.to_u32()) }
+            if has_bd {
+                let pm = bloodgauge.columnar.parse_top_level_props(r.props_json, store.sip_key)
+                let bv = match pm.get_cloned_str(bd_prop) {
+                    .Some(rv) => bloodgauge.columnar.unquote_prop_value(rv),
+                    .None => "(none)",
+                }
+                if !bd_map.contains_str(bv) { bd_map.insert(bv.clone(), Vec.filled<u64>(n_buckets, 0u64)) }
+                if bd_map.index_of_str_opt(bv) is .Some(idx) {
+                    bd_map.with_value_mut(idx) { arr => arr[bi] += 1u64 }
+                }
+            }
+        } else if compare {
+            prev_counts[bi] += 1u64
+            if want_unique { let _ = prev_bms[bi].insert(canon.to_u32()) }
+        }
+    }
+
+    // 2. Columnar partitions (min/max ts pruned + single breakdown prop column)
+    for pi in 0..store.parts.len() {
+        let pm = store.parts[pi]
+        if pm.max_ts_ms < scan_start_ms || pm.min_ts_ms > end_ms { continue }
+        let hdr = match (try bloodgauge.columnar.read_part_header(pm.path)) { .Ok(h) => h, .Err(_) => continue }
+        let ts_col = bloodgauge.columnar.read_part_ts_col(pm.path, hdr) catch { _ => continue }
+        let ev_col = bloodgauge.columnar.read_part_event_col(pm.path, hdr) catch { _ => continue }
+        let target_code: Option<u32> = if filter_ev { find_dict_code(ev_col, req.event_name) } else { .None }
+        if filter_ev && target_code.is_none() { continue }
+        let need_pids = want_unique || !store.people.tombstoned.is_empty()
+        let pid_col = if need_pids {
+            bloodgauge.columnar.read_part_person_col(pm.path, hdr) catch { _ => continue }
+        } else {
+            []
+        }
+        let bd_col_opt: Option<bloodgauge.columnar.DecodedDictColumn> = if has_bd {
+            bloodgauge.columnar.read_part_prop_column_at(pm.path, hdr, bd_prop) catch { _ => .None }
+        } else {
+            .None
+        }
+        // Pre-decode breakdown dictionary strings once per partition
+        let bd_unquoted = Vec.new<str>()
+        if bd_col_opt is .Some(bdc) {
+            for si in 0..bdc.strings.len() {
+                let sv = bdc.strings[si]
+                bd_unquoted.push(if sv.is_empty() { "(none)" } else { bloodgauge.columnar.unquote_prop_value(sv) })
+            }
+        }
+        let has_tombs = !store.people.tombstoned.is_empty()
+        for r_idx in 0..hdr.row_count {
+            if target_code is .Some(tc) && ev_col.codes[r_idx] != tc { continue }
+            let t = ts_col[r_idx]
+            if t < scan_start_ms || t > end_ms { continue }
+            let canon = if need_pids {
+                let c = store.people.canonical_readonly(pid_col[r_idx])
+                if has_tombs && store.people.is_tombstoned(c) { continue }
+                c
+            } else {
+                0u64
+            }
+            let is_cur = t >= start_ms
+            let bi_opt = bucket_for_ts(t, if is_cur { start_day_idx } else { prev_start_day_idx }, interval, n_buckets)
+            let .Some(bi) = bi_opt else { continue }
+            if is_cur {
+                cur_counts[bi] += 1u64
+                if want_unique { let _ = cur_bms[bi].insert(canon.to_u32()) }
+                if has_bd {
+                    let bv = match bd_col_opt {
+                        .Some(bdc) => {
+                            let c = bdc.codes[r_idx].to_u64()
+                            if c < bd_unquoted.len() { bd_unquoted[c].clone() } else { "(none)" }
+                        },
+                        .None => "(none)",
+                    }
+                    if !bd_map.contains_str(bv) { bd_map.insert(bv.clone(), Vec.filled<u64>(n_buckets, 0u64)) }
+                    if bd_map.index_of_str_opt(bv) is .Some(idx) {
+                        bd_map.with_value_mut(idx) { arr => arr[bi] += 1u64 }
+                    }
+                }
+            } else if compare {
+                prev_counts[bi] += 1u64
+                if want_unique { let _ = prev_bms[bi].insert(canon.to_u32()) }
+            }
+        }
+    }
+
+    let data = Vec.with_capacity<u64>(n_buckets)
+    let prev_data = Vec.with_capacity<u64>(n_buckets)
+    let total = 0u64
+    let prev_total = 0u64
+    for bi in 0..n_buckets {
+        let v = if want_unique { cur_bms[bi].len() } else { cur_counts[bi] }
+        let pv = if compare { if want_unique { prev_bms[bi].len() } else { prev_counts[bi] } } else { 0u64 }
+        data.push(v)
+        total += v
+        if compare {
+            prev_data.push(pv)
+            prev_total += pv
+        }
+    }
+    let change_pct = if compare && prev_total > 0u64 {
+        ((total.to_f64() - prev_total.to_f64()) * 100.0) / prev_total.to_f64()
+    } else {
+        0.0
+    }
+    let breakdowns = Vec.new<TrendsBreakdown>()
+    let _ = bd_map.for_each { k, arr =>
+        let bt = 0u64
+        for x in arr { bt += x }
+        breakdowns.push(TrendsBreakdown { value: k.clone(), total: bt, data: arr.clone() })
+    }
+    breakdowns.sort_by { a, b =>
+        if b.total > a.total { Ordering.Greater } else if b.total < a.total { Ordering.Less } else { Ordering.Equal }
+    }
+    let q_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+    TrendsResult {
+        event_name: req.event_name.clone(),
+        math: math,
+        interval: interval,
+        days: days,
+        labels: labels,
+        data: data,
+        previous_data: prev_data,
+        total: total,
+        previous_total: prev_total,
+        change_pct: change_pct,
+        breakdowns: breakdowns,
+        query_ms: q_ms,
+    }
+}

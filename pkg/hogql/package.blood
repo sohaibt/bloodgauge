@@ -1,0 +1,12 @@
+Package {
+    name: "bloodgauge.hogql"
+    version: "0.2.0"
+    caps: [.Fs, .Clock, .Random, .Env, .Stdio]
+    test_caps: [.Fs, .Clock, .Random, .Env, .Stdio]
+    deps: [
+        Dep { name: "bloodgauge.columnar", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+        Dep { name: "bloodgauge.insights", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+        Dep { name: "bitmap", source: .Blood }
+        Dep { name: "sketch", source: .Blood }
+    ]
+}

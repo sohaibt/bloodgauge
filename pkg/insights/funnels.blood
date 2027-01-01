@@ -1,0 +1,319 @@
+namespace bloodgauge.insights
+
+/// Compact funnel hit event for flat sort-once evaluation (zero per-row Vec cloning!).
+@derive(Copy)
+priv struct FunnelHit {
+    pub pid: u64
+    pub step: u8
+    pub ts_ms: i64
+}
+
+/// Run exact ordered multi-step FunnelsQuery accelerated by per-partition Roaring bitmaps
+/// and flat sort-once hit evaluation (fast even at 1M-5M events and bounded RAM at 400k+ users).
+pub fn run_funnel(store: bloodgauge.columnar.ProjectStore, req: FunnelsRequest, now_ms: i64) -> FunnelsResult needs { std.sys.Fs, std.sys.Clock } fails { InsightError } {
+    let t0 = std.sys.Clock.now()
+    let k = req.steps.len()
+    if k < 2u64 {
+        fail InsightError.BadInput { msg: "funnel requires at least 2 steps" }
+    }
+    let days = if (req.days ?? 14u64) == 0u64 { 14u64 } else if (req.days ?? 14u64) > 365u64 { 365u64 } else { req.days ?? 14u64 }
+    let win_s = if (req.window_seconds ?? 86400u64) == 0u64 { 86400u64 } else { req.window_seconds ?? 86400u64 }
+    let win_ms = (win_s * 1000u64).to_i64()
+    let start_ymd = add_days_ymd(ymd_from_ms(now_ms), -(days.to_i64() - 1i64))
+    let start_ms = days_from_ymd(start_ymd) * 86_400_000i64
+    let end_ms = now_ms
+    let bd_prop = req.breakdown_prop ?? ""
+    let has_bd = !bd_prop.is_empty()
+    let want_dropoff = req.include_dropoff ?? false
+    let has_tombs = !store.people.tombstoned.is_empty()
+
+    // Step 1: Build per-step candidate Roaring bitmaps from partition summaries (pruning!)
+    let step_bms = Vec.with_capacity<bitmap.Roaring>(k)
+    for _s in 0..k { step_bms.push(bitmap.Roaring.new()) }
+    let step_to_idx = std.SecureMap.with_key<str, u64>(store.sip_key)
+    for s in 0..k {
+        if !step_to_idx.contains_str(req.steps[s]) {
+            step_to_idx.insert(req.steps[s].clone(), s)
+        }
+    }
+
+    let active_parts = Vec.new<u64>()
+    let all_fully_in_window = true
+    for pi in 0..store.parts.len() {
+        let pm = store.parts[pi]
+        if pm.max_ts_ms < start_ms || pm.min_ts_ms > end_ms { continue }
+        if pm.min_ts_ms < start_ms || pm.max_ts_ms > end_ms { all_fully_in_window = false }
+        active_parts.push(pi)
+        let hdr = match (try bloodgauge.columnar.read_part_header(pm.path)) { .Ok(h) => h, .Err(_) => continue }
+        if (try bloodgauge.columnar.read_part_summary_at(pm.path, hdr, store.sip_key)) is .Ok(sum) {
+            for s in 0..k {
+                if sum.event_bitmaps.get_cloned_str(req.steps[s]) is .Some(bm) {
+                    step_bms[s].union_with(bm)
+                }
+            }
+        }
+    }
+    for i in 0..store.mem_rows.len() {
+        let r = store.mem_rows[i]
+        if r.ts_ms < start_ms || r.ts_ms > end_ms { continue }
+        if step_to_idx.get_cloned_str(r.event_name) is .Some(si) {
+            let canon = store.people.canonical_readonly(r.person_id)
+            if !has_tombs || !store.people.is_tombstoned(canon) {
+                let _ = step_bms[si].insert(canon.to_u32())
+            }
+        }
+    }
+
+    // Candidates that could possibly reach step >= 1 must appear in BOTH step 0 and step 1!
+    let cand_multi = bitmap.Roaring.intersection(step_bms[0], step_bms[1])
+    let need_exact_step0 = has_tombs || has_bd || !all_fully_in_window
+    let step0_seen = if need_exact_step0 { bitmap.Roaring.new() } else { step_bms[0].clone() }
+    let hits = Vec.new<FunnelHit>()
+    let user_bd = Map.new<u64, str>()
+
+    // 2a. Collect memtable hits
+    for i in 0..store.mem_rows.len() {
+        let r = store.mem_rows[i]
+        if r.ts_ms < start_ms || r.ts_ms > end_ms { continue }
+        let si_opt = step_to_idx.get_cloned_str(r.event_name)
+        let .Some(si) = si_opt else { continue }
+        let canon = store.people.canonical_readonly(r.person_id)
+        if has_tombs && store.people.is_tombstoned(canon) { continue }
+        let c32 = canon.to_u32()
+        if si == 0u64 {
+            if need_exact_step0 { let _ = step0_seen.insert(c32) }
+            if has_bd && user_bd.lookup(canon).is_none() {
+                let pm = bloodgauge.columnar.parse_top_level_props(r.props_json, store.sip_key)
+                let bv = match pm.get_cloned_str(bd_prop) {
+                    .Some(rv) => bloodgauge.columnar.unquote_prop_value(rv),
+                    .None => "(none)",
+                }
+                user_bd.insert(canon, bv)
+            }
+        }
+        if !cand_multi.contains(c32) { continue }
+        for s in 0..k {
+            if req.steps[s] == r.event_name {
+                hits.push(FunnelHit { pid: canon, step: s.to_u8(), ts_ms: r.ts_ms })
+            }
+        }
+    }
+
+    // 2b. Collect partition hits ONLY for candidate persons (Roaring pruned + zero Vec clones!)
+    if !cand_multi.is_empty() || need_exact_step0 {
+        for idx in 0..active_parts.len() {
+            let pm = store.parts[active_parts[idx]]
+            let hdr = match (try bloodgauge.columnar.read_part_header(pm.path)) { .Ok(h) => h, .Err(_) => continue }
+            let ev_col = bloodgauge.columnar.read_part_event_col(pm.path, hdr) catch { _ => continue }
+            let code_step = Vec.filled<u32>(ev_col.strings.len(), 0u32)
+            let any_match = false
+            for s in 0..k {
+                if s >= 16u64 { break }
+                if find_dict_code(ev_col, req.steps[s]) is .Some(c) {
+                    code_step[c.to_u64()] = code_step[c.to_u64()] | (1u32 << s.to_u32())
+                    any_match = true
+                }
+            }
+            if !any_match { continue }
+            let pid_col = bloodgauge.columnar.read_part_person_col(pm.path, hdr) catch { _ => continue }
+            let ts_col = bloodgauge.columnar.read_part_ts_col(pm.path, hdr) catch { _ => continue }
+            let bd_col_opt: Option<bloodgauge.columnar.DecodedDictColumn> = if has_bd {
+                bloodgauge.columnar.read_part_prop_column_at(pm.path, hdr, bd_prop) catch { _ => .None }
+            } else {
+                .None
+            }
+            let bd_unquoted = Vec.new<str>()
+            if bd_col_opt is .Some(bdc) {
+                for si in 0..bdc.strings.len() {
+                    let sv = bdc.strings[si]
+                    bd_unquoted.push(if sv.is_empty() { "(none)" } else { bloodgauge.columnar.unquote_prop_value(sv) })
+                }
+            }
+            let ev_codes = ev_col.codes.view_of()
+            for r_idx in 0..hdr.row_count {
+                let mask = code_step[ev_codes[r_idx].to_u64()]
+                if mask == 0u32 { continue }
+                let raw_pid = pid_col[r_idx]
+                let canon = if has_tombs {
+                    let c = store.people.canonical_readonly(raw_pid)
+                    if store.people.is_tombstoned(c) { continue }
+                    c
+                } else {
+                    raw_pid
+                }
+                let c32 = canon.to_u32()
+                let is_cand = cand_multi.contains(c32)
+                if !is_cand && !need_exact_step0 { continue }
+                let t = ts_col[r_idx]
+                if t < start_ms || t > end_ms { continue }
+                if need_exact_step0 && (mask & 1u32) != 0u32 {
+                    let _ = step0_seen.insert(c32)
+                    if has_bd && user_bd.lookup(canon).is_none() {
+                        let bv = match bd_col_opt {
+                            .Some(bdc) => {
+                                let c = bdc.codes[r_idx].to_u64()
+                                if c < bd_unquoted.len() { bd_unquoted[c].clone() } else { "(none)" }
+                            },
+                            .None => "(none)",
+                        }
+                        user_bd.insert(canon, bv)
+                    }
+                }
+                if !is_cand { continue }
+                for s in 0..k {
+                    if s >= 16u64 { break }
+                    if (mask & (1u32 << s.to_u32())) != 0u32 {
+                        hits.push(FunnelHit { pid: canon, step: s.to_u8(), ts_ms: t })
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 3: Sort flat hit array ONCE by (pid, ts_ms, step) and evaluate linearly!
+    hits.sort_by { a, b =>
+        if a.pid < b.pid { Ordering.Less }
+        else if a.pid > b.pid { Ordering.Greater }
+        else if a.ts_ms < b.ts_ms { Ordering.Less }
+        else if a.ts_ms > b.ts_ms { Ordering.Greater }
+        else if a.step < b.step { Ordering.Less }
+        else if a.step > b.step { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+
+    let counts = Vec.filled<u64>(k, 0u64)
+    counts[0] = step0_seen.len()
+    let ttc_samples = Vec.new<i64>()
+    let dropoff_persons = Vec.new<u64>()
+    let bd_counts = std.SecureMap.with_key<str, Vec<u64>>(store.sip_key)
+
+    if has_bd {
+        let it0 = step0_seen.iter()
+        while it0.next() is .Some(u32_id) {
+            let bv = user_bd.lookup(u32_id.to_u64()) ?? "(none)"
+            if !bd_counts.contains_str(bv) {
+                bd_counts.insert(bv.clone(), Vec.filled<u64>(k, 0u64))
+            }
+            if bd_counts.index_of_str_opt(bv) is .Some(idx) {
+                bd_counts.with_value_mut(idx) { arr => arr[0] += 1u64 }
+            }
+        }
+    }
+
+    let hi = 0u64
+    let n_hits = hits.len()
+    while hi < n_hits {
+        let pid = hits[hi].pid
+        let end_p = hi
+        while end_p < n_hits && hits[end_p].pid == pid {
+            end_p += 1u64
+        }
+        let max_reached = 0u64
+        let best_ttc = -1i64
+        let saw_step0 = false
+        for s0_i in hi..end_p {
+            if hits[s0_i].step != 0u8 { continue }
+            saw_step0 = true
+            let start_t = hits[s0_i].ts_ms
+            let cur_t = start_t
+            let deadline = start_t + win_ms
+            let cur_step = 0u64
+            let scan_i = s0_i + 1u64
+            while scan_i < end_p && cur_step + 1u64 < k {
+                let h = hits[scan_i]
+                if h.ts_ms > deadline { break }
+                if h.ts_ms >= cur_t && h.step.to_u64() == cur_step + 1u64 {
+                    cur_t = h.ts_ms
+                    cur_step += 1u64
+                }
+                scan_i += 1u64
+            }
+            if cur_step > max_reached { max_reached = cur_step }
+            if cur_step == k - 1u64 {
+                let ttc = cur_t - start_t
+                if best_ttc < 0i64 || ttc < best_ttc { best_ttc = ttc }
+                break
+            }
+        }
+        if saw_step0 {
+            for s in 1..=max_reached {
+                counts[s] += 1u64
+                if has_bd {
+                    let bv = user_bd.lookup(pid) ?? "(none)"
+                    if bd_counts.index_of_str_opt(bv) is .Some(idx) {
+                        bd_counts.with_value_mut(idx) { arr => arr[s] += 1u64 }
+                    }
+                }
+            }
+            if best_ttc >= 0i64 {
+                ttc_samples.push(best_ttc)
+            } else if want_dropoff && dropoff_persons.len() < 100u64 {
+                dropoff_persons.push(pid)
+            }
+        }
+        hi = end_p
+    }
+
+    if want_dropoff && dropoff_persons.len() < 100u64 {
+        let it_d = step0_seen.iter()
+        while it_d.next() is .Some(u32_id) && dropoff_persons.len() < 100u64 {
+            if !cand_multi.contains(u32_id) {
+                dropoff_persons.push(u32_id.to_u64())
+            }
+        }
+    }
+
+    let steps_out = Vec.with_capacity<FunnelStep>(k)
+    let first_cnt = counts[0]
+    for s in 0..k {
+        let c = counts[s]
+        let prev_c = if s == 0u64 { c } else { counts[s - 1u64] }
+        let conv_prev = if prev_c > 0u64 { (c.to_f64() * 100.0) / prev_c.to_f64() } else { 0.0 }
+        let conv_first = if first_cnt > 0u64 { (c.to_f64() * 100.0) / first_cnt.to_f64() } else { 0.0 }
+        steps_out.push(FunnelStep {
+            step: s + 1u64,
+            event_name: req.steps[s].clone(),
+            count: c,
+            conversion_from_prev: conv_prev,
+            conversion_from_first: conv_first,
+        })
+    }
+
+    ttc_samples.sort()
+    let avg_ttc = 0.0
+    let med_ttc = 0.0
+    let p90_ttc = 0.0
+    if !ttc_samples.is_empty() {
+        let sum_ttc = 0i64
+        for x in ttc_samples { sum_ttc += x }
+        avg_ttc = sum_ttc.to_f64() / ttc_samples.len().to_f64()
+        med_ttc = ttc_samples[ttc_samples.len() / 2u64].to_f64()
+        p90_ttc = ttc_samples[((ttc_samples.len() - 1u64) * 9u64) / 10u64].to_f64()
+    }
+
+    let breakdowns = Vec.new<FunnelBreakdown>()
+    let _ = bd_counts.for_each { bv, arr =>
+        let s0 = if arr.len() > 0u64 { arr[0] } else { 0u64 }
+        let sk = if arr.len() > 0u64 { arr[arr.len() - 1u64] } else { 0u64 }
+        let cp = if s0 > 0u64 { (sk.to_f64() * 100.0) / s0.to_f64() } else { 0.0 }
+        breakdowns.push(FunnelBreakdown { value: bv.clone(), step_counts: arr.clone(), conversion_pct: cp })
+    }
+    breakdowns.sort_by { a, b =>
+        let a0 = if a.step_counts.len() > 0u64 { a.step_counts[0] } else { 0u64 }
+        let b0 = if b.step_counts.len() > 0u64 { b.step_counts[0] } else { 0u64 }
+        if b0 > a0 { Ordering.Greater } else if b0 < a0 { Ordering.Less } else { Ordering.Equal }
+    }
+
+    let q_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+    FunnelsResult {
+        days: days,
+        window_seconds: win_s,
+        steps: steps_out,
+        avg_ttc_ms: avg_ttc,
+        median_ttc_ms: med_ttc,
+        p90_ttc_ms: p90_ttc,
+        breakdowns: breakdowns,
+        dropoff_persons: dropoff_persons,
+        query_ms: q_ms,
+    }
+}

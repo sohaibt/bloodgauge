@@ -1,0 +1,226 @@
+namespace bloodgauge.hogql
+
+@derive(Eq)
+pub enum SqlError {
+    Syntax { msg: str }
+    Semantic { msg: str }
+    Io { msg: str }
+    Limit { msg: str }
+}
+
+@derive(Eq)
+pub enum TokKind {
+    Ident
+    Str
+    Int
+    Float
+    Star
+    Plus
+    Minus
+    Slash
+    Percent
+    Eq
+    Neq
+    Lt
+    Lte
+    Gt
+    Gte
+    Comma
+    Dot
+    Colon
+    Semicolon
+    LParen
+    RParen
+    LBracket
+    RBracket
+    LBrace
+    RBrace
+    PipePipe
+    Eof
+}
+
+pub struct Token {
+    pub kind: TokKind
+    pub text: str
+    pub pos: u64
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 36u8
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || is_digit(b)
+}
+
+/// Tokenize a HogQL/SQL query string. Never panics on malformed input.
+pub fn tokenize(sql: str) -> Vec<Token> fails { SqlError } {
+    let raw = std.bytes.of_str(sql)
+    let b = raw.view_of()
+    let out = Vec.new<Token>()
+    let i = 0u64
+    while i < b.len {
+        let c = b[i]
+        if is_ws(c) {
+            i += 1u64
+            continue
+        }
+        // Line comment --
+        if c == 45u8 && i + 1u64 < b.len && b[i + 1u64] == 45u8 {
+            i += 2u64
+            while i < b.len && b[i] != 10u8 { i += 1u64 }
+            continue
+        }
+        // String literal '...'
+        if c == 39u8 {
+            let start = i
+            i += 1u64
+            let sbuf = std.bytes.Bytes.new()
+            let closed = false
+            while i < b.len {
+                let ch = b[i]
+                if ch == 92u8 && i + 1u64 < b.len {
+                    let nx = b[i + 1u64]
+                    if nx == 110u8 { sbuf.push_byte(10u8) }
+                    else if nx == 114u8 { sbuf.push_byte(13u8) }
+                    else if nx == 116u8 { sbuf.push_byte(9u8) }
+                    else { sbuf.push_byte(nx) }
+                    i += 2u64
+                    continue
+                }
+                if ch == 39u8 {
+                    if i + 1u64 < b.len && b[i + 1u64] == 39u8 {
+                        sbuf.push_byte(39u8)
+                        i += 2u64
+                        continue
+                    }
+                    closed = true
+                    i += 1u64
+                    break
+                }
+                sbuf.push_byte(ch)
+                i += 1u64
+            }
+            if !closed {
+                fail SqlError.Syntax { msg: "unterminated string literal" }
+            }
+            let txt = sbuf.to_str() catch { std.Malformed { .. } => fail SqlError.Syntax { msg: "invalid UTF-8 in string literal" } }
+            out.push(Token { kind: TokKind.Str, text: txt, pos: start })
+            continue
+        }
+        // Backtick-quoted identifier `...`
+        if c == 96u8 {
+            let start = i
+            i += 1u64
+            let id_start = i
+            while i < b.len && b[i] != 96u8 { i += 1u64 }
+            if i >= b.len { fail SqlError.Syntax { msg: "unterminated backtick identifier" } }
+            let txt = std.text.from_utf8_slice(b[id_start..i]) catch { _ => fail SqlError.Syntax { msg: "invalid UTF-8 in identifier" } }
+            i += 1u64
+            out.push(Token { kind: TokKind.Ident, text: txt, pos: start })
+            continue
+        }
+        // Double-quoted identifier "..."
+        if c == 34u8 {
+            let start = i
+            i += 1u64
+            let id_start = i
+            while i < b.len && b[i] != 34u8 { i += 1u64 }
+            if i >= b.len { fail SqlError.Syntax { msg: "unterminated quoted identifier" } }
+            let txt = std.text.from_utf8_slice(b[id_start..i]) catch { _ => fail SqlError.Syntax { msg: "invalid UTF-8 in identifier" } }
+            i += 1u64
+            out.push(Token { kind: TokKind.Ident, text: txt, pos: start })
+            continue
+        }
+        // Numbers
+        if is_digit(c) {
+            let start = i
+            let is_fl = false
+            while i < b.len && is_digit(b[i]) { i += 1u64 }
+            if i < b.len && b[i] == 46u8 && i + 1u64 < b.len && is_digit(b[i + 1u64]) {
+                is_fl = true
+                i += 1u64
+                while i < b.len && is_digit(b[i]) { i += 1u64 }
+            }
+            let txt = std.text.from_utf8_slice(b[start..i]) catch { _ => "0" }
+            out.push(Token { kind: if is_fl { TokKind.Float } else { TokKind.Int }, text: txt, pos: start })
+            continue
+        }
+        // Identifiers / keywords
+        if is_ident_start(c) {
+            let start = i
+            while i < b.len && is_ident_char(b[i]) { i += 1u64 }
+            let txt = std.text.from_utf8_slice(b[start..i]) catch { _ => "" }
+            out.push(Token { kind: TokKind.Ident, text: txt, pos: start })
+            continue
+        }
+        // Two-char operators
+        if i + 1u64 < b.len {
+            let n = b[i + 1u64]
+            if (c == 33u8 && n == 61u8) || (c == 60u8 && n == 62u8) {
+                out.push(Token { kind: TokKind.Neq, text: "!=", pos: i })
+                i += 2u64
+                continue
+            }
+            if c == 60u8 && n == 61u8 {
+                out.push(Token { kind: TokKind.Lte, text: "<=", pos: i })
+                i += 2u64
+                continue
+            }
+            if c == 62u8 && n == 61u8 {
+                out.push(Token { kind: TokKind.Gte, text: ">=", pos: i })
+                i += 2u64
+                continue
+            }
+            if c == 61u8 && n == 61u8 {
+                out.push(Token { kind: TokKind.Eq, text: "==", pos: i })
+                i += 2u64
+                continue
+            }
+            if c == 124u8 && n == 124u8 {
+                out.push(Token { kind: TokKind.PipePipe, text: "||", pos: i })
+                i += 2u64
+                continue
+            }
+        }
+        // Single-char tokens
+        let kind_opt: Option<TokKind> = match c {
+            42u8 => .Some(TokKind.Star),
+            43u8 => .Some(TokKind.Plus),
+            45u8 => .Some(TokKind.Minus),
+            47u8 => .Some(TokKind.Slash),
+            37u8 => .Some(TokKind.Percent),
+            61u8 => .Some(TokKind.Eq),
+            60u8 => .Some(TokKind.Lt),
+            62u8 => .Some(TokKind.Gt),
+            44u8 => .Some(TokKind.Comma),
+            46u8 => .Some(TokKind.Dot),
+            58u8 => .Some(TokKind.Colon),
+            59u8 => .Some(TokKind.Semicolon),
+            40u8 => .Some(TokKind.LParen),
+            41u8 => .Some(TokKind.RParen),
+            91u8 => .Some(TokKind.LBracket),
+            93u8 => .Some(TokKind.RBracket),
+            123u8 => .Some(TokKind.LBrace),
+            125u8 => .Some(TokKind.RBrace),
+            _ => .None,
+        }
+        match kind_opt {
+            .Some(k) => {
+                out.push(Token { kind: k, text: "", pos: i })
+                i += 1u64
+            },
+            .None => fail SqlError.Syntax { msg: "unexpected character at position ${i}" },
+        }
+    }
+    out.push(Token { kind: TokKind.Eof, text: "", pos: b.len })
+    out
+}

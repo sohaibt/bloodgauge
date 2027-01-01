@@ -3,7 +3,7 @@ namespace bloodgauge
 pub const VERSION: str = "0.2.0"
 
 priv fn print_help() needs { std.sys.Stdio } {
-    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("bloodgauge ${VERSION} - Columnar PostHog-compatible analytics in Blood\n\nUsage:\n  bloodgauge serve [--host 127.0.0.1] [--port 8080] [--data ./data]\n  bloodgauge mcp [--data ./data] [--project default] [--allow-write]\n  bloodgauge bench [--events 1000000] [--users 50000] [--seed 1] [--data /tmp/bg_bench] [--markdown] [--json-out path]\n  bloodgauge --version\n  bloodgauge --help\n\nEnvironment variables:\n  BLOODGAUGE_HOST           Bind address (default 127.0.0.1)\n  BLOODGAUGE_PORT           Bind port (default 8080)\n  BLOODGAUGE_DATA           Data directory (default ./data)\n  BLOODGAUGE_ADMIN_TOKEN    Required for non-loopback binds and admin UI/API\n  BLOODGAUGE_MAX_BODY_BYTES Max request payload size (default 4194304)\n  BLOODGAUGE_RATE_LIMIT_RPS Requests/sec GCRA limit (default 5000)\n").view_of())
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("bloodgauge ${VERSION} - Columnar PostHog-compatible analytics in Blood\n\nUsage:\n  bloodgauge serve [--host 127.0.0.1] [--port 8080] [--data ./data]\n  bloodgauge ask \"<SQL>\" [--data ./data] [--project default] [--format table|json|csv]\n  bloodgauge mcp [--data ./data] [--project default] [--allow-write]\n  bloodgauge bench [--events 1000000] [--users 50000] [--seed 1] [--data /tmp/bg_bench] [--markdown] [--json-out path]\n  bloodgauge --version\n  bloodgauge --help\n\nEnvironment variables:\n  BLOODGAUGE_HOST           Bind address (default 127.0.0.1)\n  BLOODGAUGE_PORT           Bind port (default 8080)\n  BLOODGAUGE_DATA           Data directory (default ./data)\n  BLOODGAUGE_ADMIN_TOKEN    Required for non-loopback binds and admin UI/API\n  BLOODGAUGE_MAX_BODY_BYTES Max request payload size (default 4194304)\n  BLOODGAUGE_RATE_LIMIT_RPS Requests/sec GCRA limit (default 5000)\n").view_of())
 }
 
 pub fn main() -> u8 {
@@ -55,6 +55,67 @@ pub fn main() -> u8 {
                 rate_limit_rps: rps,
             }
             return run_server(cfg)
+        }
+        if cmd == "ask" {
+            let sql = ""
+            let data_dir = std.sys.Env.var("BLOODGAUGE_DATA") ?? "./data"
+            let project_id = "default"
+            let fmt = "table"
+            let i = 1u64
+            while i < args.len() {
+                let a = args[i]
+                if (a == "--data" || a == "--db") && i + 1u64 < args.len() {
+                    data_dir = args[i + 1u64].clone()
+                    i += 2u64
+                } else if a == "--project" && i + 1u64 < args.len() {
+                    project_id = args[i + 1u64].clone()
+                    i += 2u64
+                } else if a == "--format" && i + 1u64 < args.len() {
+                    fmt = args[i + 1u64].lower()
+                    i += 2u64
+                } else if sql.is_empty() {
+                    sql = a.clone()
+                    i += 1u64
+                } else {
+                    i += 1u64
+                }
+            }
+            if sql.is_empty() {
+                std.sys.Stdio.eprintln("bloodgauge ask: SQL query argument required")
+                return 1u8
+            }
+            let sip_key = std.crypto.SipKey.random() catch { _ => std.crypto.SipKey.from_bytes([23u8; 16]) }
+            let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+            let store = bloodgauge.columnar.ProjectStore.open(data_dir, project_id, bloodgauge.columnar.StoreConfig.defaults(), now_ms, sip_key) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("bloodgauge ask: failed to open project store")
+                    return 1u8
+                },
+            }
+            let params = std.SecureMap.with_key<str, bloodgauge.hogql.Val>(sip_key)
+            let qr = bloodgauge.hogql.run_hogql(store, sql, params, now_ms) catch {
+                bloodgauge.hogql.SqlError.Syntax { msg } => {
+                    std.sys.Stdio.eprintln("SQL syntax error: $msg")
+                    return 1u8
+                },
+                bloodgauge.hogql.SqlError.Semantic { msg } => {
+                    std.sys.Stdio.eprintln("SQL error: $msg")
+                    return 1u8
+                },
+                _ => {
+                    std.sys.Stdio.eprintln("SQL execution error")
+                    return 1u8
+                },
+            }
+            let out_s = if fmt == "json" {
+                bloodgauge.hogql.format_query_json(qr)
+            } else if fmt == "csv" {
+                bloodgauge.hogql.format_query_csv(qr)
+            } else {
+                bloodgauge.hogql.format_query_table(qr)
+            }
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${out_s}\n").view_of())
+            return 0u8
         }
         if cmd == "mcp" {
             let data_dir = std.sys.Env.var("BLOODGAUGE_DATA") ?? "./data"

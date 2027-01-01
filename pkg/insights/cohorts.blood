@@ -1,0 +1,189 @@
+namespace bloodgauge.insights
+
+priv fn project_dir(store: bloodgauge.columnar.ProjectStore) -> str {
+    std.path.join(std.path.join(store.root_dir, "projects"), store.project_id)
+}
+
+/// Load persisted cohorts for a project.
+pub fn load_cohorts(store: bloodgauge.columnar.ProjectStore) -> Vec<Cohort> needs { std.sys.Fs } {
+    let path = std.path.join(project_dir(store), "cohorts.json")
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { return [] }
+    let txt = std.sys.Fs.read_text(path) catch { _ => return [] }
+    std.json.decode<Vec<Cohort>>(txt) catch { _ => [] }
+}
+
+/// Save cohorts atomically for a project.
+pub fn save_cohorts(store: bloodgauge.columnar.ProjectStore, cohorts: [Cohort]) needs { std.sys.Fs } fails { InsightError } {
+    let dir = project_dir(store)
+    let path = std.path.join(dir, "cohorts.json")
+    let tmp = std.path.join(dir, "cohorts.json.tmp")
+    std.sys.write_text(tmp, std.json.encode(cohorts.to_vec())) catch { _ => fail InsightError.Io { msg: "failed to write cohorts.json" } }
+    std.sys.Fs.rename(tmp, path) catch { _ => fail InsightError.Io { msg: "failed to rename cohorts.json" } }
+}
+
+/// Load persisted groups for a project.
+pub fn load_groups(store: bloodgauge.columnar.ProjectStore) -> Vec<GroupRecord> needs { std.sys.Fs } {
+    let path = std.path.join(project_dir(store), "groups.json")
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { return [] }
+    let txt = std.sys.Fs.read_text(path) catch { _ => return [] }
+    std.json.decode<Vec<GroupRecord>>(txt) catch { _ => [] }
+}
+
+/// Save groups atomically for a project.
+pub fn save_groups(store: bloodgauge.columnar.ProjectStore, groups: [GroupRecord]) needs { std.sys.Fs } fails { InsightError } {
+    let dir = project_dir(store)
+    let path = std.path.join(dir, "groups.json")
+    let tmp = std.path.join(dir, "groups.json.tmp")
+    std.sys.write_text(tmp, std.json.encode(groups.to_vec())) catch { _ => fail InsightError.Io { msg: "failed to write groups.json" } }
+    std.sys.Fs.rename(tmp, path) catch { _ => fail InsightError.Io { msg: "failed to rename groups.json" } }
+}
+
+/// Resolve a cohort (static or dynamic) into a Roaring bitmap of non-tombstoned canonical person_ids.
+pub fn resolve_cohort_bitmap(store: bloodgauge.columnar.ProjectStore, c: Cohort, now_ms: i64) -> bitmap.Roaring needs { std.sys.Fs } {
+    let out = bitmap.Roaring.new()
+    if c.kind == "static" {
+        for pid in c.person_ids {
+            let canon = store.people.canonical_readonly(pid)
+            if !store.people.is_tombstoned(canon) {
+                let _ = out.insert(canon.to_u32())
+            }
+        }
+        return out
+    }
+    let days = if c.days == 0u64 { 30u64 } else { c.days }
+    let start_ms = now_ms - (days.to_i64() * 86_400_000i64)
+    let has_ev = !c.event_name.is_empty()
+    let has_prop = !c.prop_key.is_empty()
+
+    // Check person properties first if no event filter
+    if !has_ev && has_prop {
+        let _ = store.people.props.for_each { pid, pj =>
+            let canon = store.people.canonical_readonly(pid)
+            if store.people.is_tombstoned(canon) { return () }
+            let pm = bloodgauge.columnar.parse_top_level_props(pj, store.sip_key)
+            if pm.get_cloned_str(c.prop_key) is .Some(raw_v) {
+                if bloodgauge.columnar.unquote_prop_value(raw_v) == c.prop_val {
+                    let _ = out.insert(canon.to_u32())
+                }
+            }
+        }
+        return out
+    }
+
+    // Dynamic behavioral cohort: scan memtable + matching partitions (only required columns!)
+    for i in 0..store.mem_rows.len() {
+        let r = store.mem_rows[i]
+        if r.ts_ms < start_ms || r.ts_ms > now_ms { continue }
+        let canon = store.people.canonical_readonly(r.person_id)
+        if store.people.is_tombstoned(canon) { continue }
+        if has_ev && r.event_name != c.event_name { continue }
+        if has_prop {
+            let pm = bloodgauge.columnar.parse_top_level_props(r.props_json, store.sip_key)
+            let matched = match pm.get_cloned_str(c.prop_key) {
+                .Some(rv) => bloodgauge.columnar.unquote_prop_value(rv) == c.prop_val,
+                .None => false,
+            }
+            if !matched { continue }
+        }
+        let _ = out.insert(canon.to_u32())
+    }
+
+    for pi in 0..store.parts.len() {
+        let pm = store.parts[pi]
+        if pm.max_ts_ms < start_ms || pm.min_ts_ms > now_ms { continue }
+        let hdr = match (try bloodgauge.columnar.read_part_header(pm.path)) { .Ok(h) => h, .Err(_) => continue }
+        if !has_prop && has_ev && pm.min_ts_ms >= start_ms && pm.max_ts_ms <= now_ms {
+            // Fast path: Roaring bitmap directly from BLK_SUMMARY!
+            if (try bloodgauge.columnar.read_part_summary_at(pm.path, hdr, store.sip_key)) is .Ok(sum) {
+                if sum.event_bitmaps.get_cloned_str(c.event_name) is .Some(bm) {
+                    let iter = bm.iter()
+                    while iter.next() is .Some(raw_pid) {
+                        let canon = store.people.canonical_readonly(raw_pid.to_u64())
+                        if !store.people.is_tombstoned(canon) {
+                            let _ = out.insert(canon.to_u32())
+                        }
+                    }
+                    continue
+                }
+            }
+        }
+        let ts_col = bloodgauge.columnar.read_part_ts_col(pm.path, hdr) catch { _ => continue }
+        let pid_col = bloodgauge.columnar.read_part_person_col(pm.path, hdr) catch { _ => continue }
+        let ev_col = bloodgauge.columnar.read_part_event_col(pm.path, hdr) catch { _ => continue }
+        let target_ev_code: Option<u32> = if has_ev { find_dict_code(ev_col, c.event_name) } else { .None }
+        if has_ev && target_ev_code.is_none() { continue }
+        let prop_col_opt: Option<bloodgauge.columnar.DecodedDictColumn> = if has_prop {
+            bloodgauge.columnar.read_part_prop_column_at(pm.path, hdr, c.prop_key) catch { _ => .None }
+        } else {
+            .None
+        }
+        if has_prop && prop_col_opt.is_none() { continue }
+        for r_idx in 0..hdr.row_count {
+            let t = ts_col[r_idx]
+            if t < start_ms || t > now_ms { continue }
+            if target_ev_code is .Some(ec) && ev_col.codes[r_idx] != ec { continue }
+            if prop_col_opt is .Some(pcol) {
+                if prop_val_at(pcol, r_idx) != c.prop_val { continue }
+            }
+            let canon = store.people.canonical_readonly(pid_col[r_idx])
+            if !store.people.is_tombstoned(canon) {
+                let _ = out.insert(canon.to_u32())
+            }
+        }
+    }
+    out
+}
+
+/// List distinct event definitions (count + last_seen_ms), honoring tombstones.
+pub fn list_event_definitions(store: bloodgauge.columnar.ProjectStore) -> Vec<EventDef> needs { std.sys.Fs } {
+    let counts = std.SecureMap.with_key<str, u64>(store.sip_key)
+    let last_seen = std.SecureMap.with_key<str, i64>(store.sip_key)
+    for i in 0..store.mem_rows.len() {
+        let r = store.mem_rows[i]
+        if store.people.is_tombstoned(r.person_id) { continue }
+        counts.insert(r.event_name.clone(), (counts.get_cloned_str(r.event_name) ?? 0u64) + 1u64)
+        let prev_ls = last_seen.get_cloned_str(r.event_name) ?? 0i64
+        if r.ts_ms > prev_ls { last_seen.insert(r.event_name.clone(), r.ts_ms) }
+    }
+    for pi in 0..store.parts.len() {
+        let pm = store.parts[pi]
+        let hdr = match (try bloodgauge.columnar.read_part_header(pm.path)) { .Ok(h) => h, .Err(_) => continue }
+        if (try bloodgauge.columnar.read_part_summary_at(pm.path, hdr, store.sip_key)) is .Ok(sum) {
+            let _ = sum.event_counts.for_each { ev, cnt =>
+                counts.insert(ev.clone(), (counts.get_cloned_str(ev) ?? 0u64) + cnt)
+                let prev_ls = last_seen.get_cloned_str(ev) ?? 0i64
+                if pm.max_ts_ms > prev_ls { last_seen.insert(ev.clone(), pm.max_ts_ms) }
+            }
+        }
+    }
+    let out = Vec.new<EventDef>()
+    let _ = counts.for_each { k, v =>
+        out.push(EventDef { name: k.clone(), count: v, last_seen_ms: last_seen.get_cloned_str(k) ?? 0i64 })
+    }
+    out.sort_by { a, b =>
+        if b.count > a.count { Ordering.Greater } else if b.count < a.count { Ordering.Less } else { Ordering.Equal }
+    }
+    out
+}
+
+/// List distinct property definitions across memtable and v3 partition directories (zero decompression!).
+pub fn list_property_definitions(store: bloodgauge.columnar.ProjectStore) -> Vec<PropDef> needs { std.sys.Fs } {
+    let seen = std.SecureMap.with_key<str, u8>(store.sip_key)
+    for i in 0..store.mem_rows.len() {
+        let m = bloodgauge.columnar.parse_top_level_props(store.mem_rows[i].props_json, store.sip_key)
+        let _ = m.for_each { k, _v => seen.insert(k.clone(), 1u8) }
+    }
+    for pi in 0..store.parts.len() {
+        let hdr = match (try bloodgauge.columnar.read_part_header(store.parts[pi].path)) { .Ok(h) => h, .Err(_) => continue }
+        let names = bloodgauge.columnar.read_part_prop_names(store.parts[pi].path, hdr) catch { _ => [] }
+        for nm in names { seen.insert(nm.clone(), 1u8) }
+    }
+    let out = Vec.new<PropDef>()
+    let _ = seen.for_each { k, _v =>
+        out.push(PropDef { name: k.clone(), is_numeric: false })
+    }
+    out.sort_by { a, b =>
+        if a.name < b.name { Ordering.Less } else if a.name > b.name { Ordering.Greater } else { Ordering.Equal }
+    }
+    out
+}

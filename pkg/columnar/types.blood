@@ -111,6 +111,15 @@ pub struct MemRow {
     pub props_json: str
 }
 
+/// Outcome of physical GDPR tombstone compaction.
+@derive(Copy, std.Json)
+pub struct CompactResult {
+    pub parts_scanned: u64
+    pub parts_rewritten: u64
+    pub rows_scrubbed: u64
+    pub mem_rows_scrubbed: u64
+}
+
 /// Outcome of an ingest batch call.
 @derive(Copy)
 pub struct FlushResult {

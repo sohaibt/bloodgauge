@@ -1,0 +1,203 @@
+namespace bloodgauge.insights
+
+@derive(Eq)
+pub enum InsightError {
+    BadInput { msg: str }
+    Io { msg: str }
+    NotFound { msg: str }
+}
+
+/// Convert Unix epoch milliseconds to UTC YYYYMMDD integer bucket.
+pub fn ymd_from_ms(ts_ms: i64) -> i64 {
+    let secs = if ts_ms < 0i64 { 0i64 } else { ts_ms / 1000i64 }
+    let z = secs / 86400i64 + 719468i64
+    let era = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    let year = y + (if m <= 2i64 { 1i64 } else { 0i64 })
+    year * 10000i64 + m * 100i64 + d
+}
+
+/// Convert UTC YYYYMMDD to Unix days since 1970-01-01.
+pub fn days_from_ymd(ymd: i64) -> i64 {
+    let y0 = ymd / 10000i64
+    let m = (ymd / 100i64) % 100i64
+    let d = ymd % 100i64
+    let y = if m <= 2i64 { y0 - 1i64 } else { y0 }
+    let era = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe = y - era * 400i64
+    let mp = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+pub fn add_days_ymd(ymd: i64, delta_days: i64) -> i64 {
+    let days = days_from_ymd(ymd) + delta_days
+    ymd_from_ms(days * 86400i64 * 1000i64)
+}
+
+/// Day index from epoch ms (floor division).
+pub fn day_idx_from_ms(ts_ms: i64) -> i64 {
+    if ts_ms < 0i64 { 0i64 } else { ts_ms / 86_400_000i64 }
+}
+
+/// Event definition summary.
+@derive(std.Json)
+pub struct EventDef {
+    pub name: str
+    pub count: u64
+    pub last_seen_ms: i64
+}
+
+/// Property definition summary.
+@derive(std.Json)
+pub struct PropDef {
+    pub name: str
+    pub is_numeric: bool
+}
+
+/// Cohort definition (static person list or dynamic event/property filter).
+@derive(std.Json)
+pub struct Cohort {
+    pub id: str
+    pub name: str
+    pub kind: str
+    pub event_name: str
+    pub prop_key: str
+    pub prop_val: str
+    pub days: u64
+    pub person_ids: Vec<u64>
+    pub created_at_ms: i64
+}
+
+/// Group record for B2B / group analytics.
+@derive(std.Json)
+pub struct GroupRecord {
+    pub group_type: str
+    pub group_key: str
+    pub props_json: str
+    pub created_at_ms: i64
+}
+
+/// TrendsQuery request and response types.
+@derive(std.Json)
+pub struct TrendsRequest {
+    pub event_name: str
+    pub math: Option<str> = .None
+    pub interval: Option<str> = .None
+    pub days: Option<u64> = .None
+    pub breakdown_prop: Option<str> = .None
+    pub compare: Option<bool> = .None
+}
+
+@derive(std.Json)
+pub struct TrendsBreakdown {
+    pub value: str
+    pub total: u64
+    pub data: Vec<u64>
+}
+
+@derive(std.Json)
+pub struct TrendsResult {
+    pub event_name: str
+    pub math: str
+    pub interval: str
+    pub days: u64
+    pub labels: Vec<i64>
+    pub data: Vec<u64>
+    pub previous_data: Vec<u64>
+    pub total: u64
+    pub previous_total: u64
+    pub change_pct: f64
+    pub breakdowns: Vec<TrendsBreakdown>
+    pub query_ms: f64
+}
+
+/// FunnelsQuery request and response types.
+@derive(std.Json)
+pub struct FunnelsRequest {
+    pub steps: Vec<str>
+    pub days: Option<u64> = .None
+    pub window_seconds: Option<u64> = .None
+    pub breakdown_prop: Option<str> = .None
+    pub include_dropoff: Option<bool> = .None
+}
+
+@derive(std.Json)
+pub struct FunnelStep {
+    pub step: u64
+    pub event_name: str
+    pub count: u64
+    pub conversion_from_prev: f64
+    pub conversion_from_first: f64
+}
+
+@derive(std.Json)
+pub struct FunnelBreakdown {
+    pub value: str
+    pub step_counts: Vec<u64>
+    pub conversion_pct: f64
+}
+
+@derive(std.Json)
+pub struct FunnelsResult {
+    pub days: u64
+    pub window_seconds: u64
+    pub steps: Vec<FunnelStep>
+    pub avg_ttc_ms: f64
+    pub median_ttc_ms: f64
+    pub p90_ttc_ms: f64
+    pub breakdowns: Vec<FunnelBreakdown>
+    pub dropoff_persons: Vec<u64>
+    pub query_ms: f64
+}
+
+/// RetentionQuery request and response types.
+@derive(std.Json)
+pub struct RetentionRequest {
+    pub start_event: str
+    pub return_event: str
+    pub periods: Option<u64> = .None
+    pub unit: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct RetentionRow {
+    pub cohort_ymd: i64
+    pub cohort_size: u64
+    pub retained: Vec<u64>
+    pub pct: Vec<f64>
+}
+
+@derive(std.Json)
+pub struct RetentionResult {
+    pub start_event: str
+    pub return_event: str
+    pub periods: u64
+    pub unit: str
+    pub rows: Vec<RetentionRow>
+    pub query_ms: f64
+}
+
+/// Helper: find all dictionary codes matching an exact target string.
+pub fn find_dict_code(dict: bloodgauge.columnar.DecodedDictColumn, target: str) -> Option<u32> {
+    for i in 0..dict.strings.len() {
+        if dict.strings[i] == target {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Helper: unquoted value lookup in a decoded property dictionary column.
+pub fn prop_val_at(dict: bloodgauge.columnar.DecodedDictColumn, row_idx: u64) -> str {
+    let raw = dict.get(row_idx)
+    if raw.is_empty() { return "" }
+    bloodgauge.columnar.unquote_prop_value(raw)
+}
