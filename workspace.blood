@@ -1,6 +1,11 @@
 Workspace {
     toolchain: "0.0.30"
-    members: ["pkg/columnar", "pkg/auth", "pkg/insights", "pkg/hogql", "pkg/core", "pkg/mcp", "pkg/bench", "app"]
+    members: [
+        "pkg/columnar", "pkg/auth", "pkg/insights", "pkg/hogql",
+        "pkg/audit", "pkg/flags", "pkg/experiments", "pkg/surveys",
+        "pkg/replays", "pkg/heatmaps", "pkg/sourcemap", "pkg/errors", "pkg/ai",
+        "pkg/core", "pkg/mcp", "pkg/bench", "app"
+    ]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
         Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }

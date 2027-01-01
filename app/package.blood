@@ -9,6 +9,15 @@ Package {
         Dep { name: "bloodgauge.auth", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
         Dep { name: "bloodgauge.insights", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
         Dep { name: "bloodgauge.hogql", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+        Dep { name: "bloodgauge.audit", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+        Dep { name: "bloodgauge.flags", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+        Dep { name: "bloodgauge.experiments", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+        Dep { name: "bloodgauge.surveys", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+        Dep { name: "bloodgauge.replays", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+        Dep { name: "bloodgauge.heatmaps", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+        Dep { name: "bloodgauge.sourcemap", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+        Dep { name: "bloodgauge.errors", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+        Dep { name: "bloodgauge.ai", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
         Dep { name: "bloodgauge.core", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
         Dep { name: "bloodgauge.mcp", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
         Dep { name: "bloodgauge.bench", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }

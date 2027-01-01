@@ -1,0 +1,165 @@
+namespace bloodgauge.replays
+
+/// Single replay chunk stored as JSON line inside `projects/<id>/replays/<session_id>.bgr`.
+@derive(std.Json)
+pub struct ReplayChunk {
+    pub ts_ms: i64
+    pub person_id: u64
+    pub distinct_id: str
+    pub window_id: str
+    pub data_json: str
+    pub console_logs: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ReplaySummary {
+    pub session_id: str
+    pub person_id: u64
+    pub distinct_id: str
+    pub chunk_count: u64
+    pub start_ts_ms: i64
+    pub end_ts_ms: i64
+    pub console_log_count: u64
+}
+
+pub fn is_valid_session_id(sid: str) -> bool {
+    if sid.is_empty() || sid.len() > 128u64 { return false }
+    let raw = std.bytes.of_str(sid)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn replays_dir(store_root: str) -> str {
+    std.path.join(store_root, "replays")
+}
+
+/// Append a replay chunk to `projects/<id>/replays/<session_id>.bgr` (newline-delimited zstd-ready).
+/// For simplicity and zero extra codec risk we store clean length/newline-delimited `.bgr` records
+/// and support instant GDPR scrubbing on `scrub_tombstones`.
+pub fn append_chunk(
+    store_root: str,
+    session_id: str,
+    chunk: ReplayChunk,
+) -> bool needs { std.sys.Fs } {
+    if !is_valid_session_id(session_id) { return false }
+    let dir = replays_dir(store_root)
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let path = std.path.join(dir, "${session_id}.bgr")
+    let line = "${std.json.encode(chunk)}\n"
+    let fd = match (try std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)) {
+        .Ok(f) => f,
+        .Err(_) => return false,
+    }
+    let sz = std.sys.Fs.size(fd) catch { _ => 0u64 }
+    let _ = try std.sys.Fs.write_at(fd, sz, std.bytes.of_str(line).view_of())
+    let _ = try std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)
+    let _ = try std.sys.Fs.close(move fd)
+    true
+}
+
+/// Read all visible (non-tombstoned) chunks for a session.
+pub fn get_session_chunks(
+    store: bloodgauge.columnar.ProjectStore,
+    session_id: str,
+) -> Vec<ReplayChunk> needs { std.sys.Fs } {
+    if !is_valid_session_id(session_id) { return [] }
+    let path = std.path.join(replays_dir(store.root_dir), "${session_id}.bgr")
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { return [] }
+    let txt = std.sys.Fs.read_text(path) catch { _ => return [] }
+    let has_tombs = !store.people.tombstoned.is_empty()
+    let has_merges = store.people.has_merges
+    let out = Vec.new<ReplayChunk>()
+    for line in txt.lines() {
+        let ln = line.trim()
+        if ln.is_empty() { continue }
+        if (try std.json.decode<ReplayChunk>(ln)) is .Ok(c) {
+            let pid = if has_merges { store.people.canonical_readonly(c.person_id) } else { c.person_id }
+            if has_tombs && store.people.is_tombstoned(pid) { continue }
+            let c2 = c.clone()
+            c2.person_id = pid
+            out.push(c2)
+        }
+    }
+    out
+}
+
+/// List visible session recordings (honoring canonical merges and GDPR tombstones).
+pub fn list_recordings(store: bloodgauge.columnar.ProjectStore) -> Vec<ReplaySummary> needs { std.sys.Fs } {
+    let dir = replays_dir(store.root_dir)
+    if !(std.sys.Fs.exists(dir) catch { _ => false }) { return [] }
+    let entries = std.sys.Fs.list(dir) catch { _ => return [] }
+    let out = Vec.new<ReplaySummary>()
+    for ent in entries {
+        let name = ent.name.clone()
+        if !name.ends_with(".bgr") { continue }
+        let sid = name[0..(name.len() - 4u64)].clone()
+        let chunks = get_session_chunks(store, sid)
+        if chunks.is_empty() { continue }
+        let start_ts = chunks[0].ts_ms
+        let end_ts = chunks[0].ts_ms
+        let logs = 0u64
+        for c in chunks {
+            if c.ts_ms < start_ts { start_ts = c.ts_ms }
+            if c.ts_ms > end_ts { end_ts = c.ts_ms }
+            logs += c.console_logs.len()
+        }
+        out.push(ReplaySummary {
+            session_id: sid,
+            person_id: chunks[0].person_id,
+            distinct_id: chunks[0].distinct_id.clone(),
+            chunk_count: chunks.len(),
+            start_ts_ms: start_ts,
+            end_ts_ms: end_ts,
+            console_log_count: logs,
+        })
+    }
+    out
+}
+
+/// Physically scrub all replay chunks belonging to tombstoned persons.
+/// Removes empty `.bgr` files completely so zero residual victim bytes stay on disk.
+pub fn scrub_tombstones(store: bloodgauge.columnar.ProjectStore) -> u64 needs { std.sys.Fs } {
+    if store.people.tombstoned.is_empty() { return 0u64 }
+    let dir = replays_dir(store.root_dir)
+    if !(std.sys.Fs.exists(dir) catch { _ => false }) { return 0u64 }
+    let entries = std.sys.Fs.list(dir) catch { _ => return 0u64 }
+    let has_merges = store.people.has_merges
+    let scrubbed = 0u64
+    for ent in entries {
+        let name = ent.name.clone()
+        if !name.ends_with(".bgr") { continue }
+        let path = std.path.join(dir, name)
+        let txt = std.sys.Fs.read_text(path) catch { _ => continue }
+        let kept = Vec.new<str>()
+        let file_dirty = false
+        for line in txt.lines() {
+            let ln = line.trim()
+            if ln.is_empty() { continue }
+            if (try std.json.decode<ReplayChunk>(ln)) is .Ok(c) {
+                let pid = if has_merges { store.people.canonical_readonly(c.person_id) } else { c.person_id }
+                if store.people.is_tombstoned(pid) {
+                    scrubbed += 1u64
+                    file_dirty = true
+                } else {
+                    kept.push(ln.clone())
+                }
+            }
+        }
+        if file_dirty {
+            if kept.is_empty() {
+                let _ = std.sys.Fs.remove(path) catch { _ => () }
+            } else {
+                let joined = ""
+                for k in kept { joined = "${joined}${k}\n" }
+                let tmp = "${path}.tmp"
+                let _ = std.sys.Fs.write(tmp, std.bytes.of_str(joined)) catch { _ => continue }
+                let _ = std.sys.Fs.rename(tmp, path) catch { _ => () }
+            }
+        }
+    }
+    scrubbed
+}

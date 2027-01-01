@@ -1,0 +1,155 @@
+namespace bloodgauge.ai
+
+@derive(Eq)
+pub enum AiError {
+    BadInput { msg: str }
+    Io { msg: str }
+}
+
+@derive(std.Json)
+pub struct AiGeneration {
+    pub ts_ms: i64
+    pub person_id: u64
+    pub model: str
+    pub provider: str
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub latency_ms: f64
+    pub cost_usd: f64
+    pub trace_id: str
+}
+
+@derive(std.Json)
+pub struct AiOverview {
+    pub generations: u64
+    pub total_input_tokens: u64
+    pub total_output_tokens: u64
+    pub total_cost_usd: f64
+    pub avg_latency_ms: f64
+}
+
+pub fn load_overrides(store_root: str) -> Vec<ModelPrice> needs { std.sys.Fs } {
+    let path = std.path.join(store_root, "ai_pricing.json")
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { return [] }
+    let txt = std.sys.Fs.read_text(path) catch { _ => return [] }
+    std.json.decode<Vec<ModelPrice>>(txt) catch { _ => [] }
+}
+
+pub fn save_overrides(store_root: str, overrides: Vec<ModelPrice>) needs { std.sys.Fs } fails { AiError } {
+    for p in overrides {
+        if p.model.trim().is_empty() || p.input_per_mtok < 0.0 || p.output_per_mtok < 0.0 {
+            fail AiError.BadInput { msg: "invalid model pricing entry" }
+        }
+    }
+    let path = std.path.join(store_root, "ai_pricing.json")
+    let tmp = "${path}.tmp"
+    let data = std.json.encode(overrides)
+    let _ = std.sys.Fs.write(tmp, std.bytes.of_str(data)) catch {
+        e => fail AiError.Io { msg: "${e}" }
+    }
+    let _ = std.sys.Fs.rename(tmp, path) catch {
+        e => fail AiError.Io { msg: "${e}" }
+    }
+}
+
+priv fn prop_str(m: std.SecureMap<str, str>, key: str) -> str {
+    match m.get_cloned_str(key) {
+        .Some(v) => bloodgauge.columnar.unquote_prop_value(v),
+        .None => "",
+    }
+}
+
+priv fn prop_u64(m: std.SecureMap<str, str>, key: str) -> u64 {
+    let s = prop_str(m, key)
+    std.num.parse_u64(s) catch { _ => 0u64 }
+}
+
+priv fn prop_f64(m: std.SecureMap<str, str>, key: str) -> f64 {
+    let s = prop_str(m, key)
+    std.num.parse_f64(s) catch { _ => 0.0 }
+}
+
+priv fn scan_generations(store: bloodgauge.columnar.ProjectStore, limit: u64) -> (AiOverview, Vec<AiGeneration>) needs { std.sys.Fs } {
+    let sip = store.sip_key
+    let overrides = load_overrides(store.root_dir)
+    let has_tombs = !store.people.tombstoned.is_empty()
+    let has_merges = store.people.has_merges
+    let gens = Vec.new<AiGeneration>()
+    let count = 0u64
+    let tin = 0u64
+    let tout = 0u64
+    let tcost = 0.0
+    let tlat = 0.0
+    let target = "$$ai_generation"
+
+    for p in store.parts {
+        let evs = bloodgauge.columnar.read_part_all_mem_rows(p.path) catch { _ => continue }
+        for e in evs {
+            if e.event_name != target { continue }
+            let pid = if has_merges { store.people.canonical_readonly(e.person_id) } else { e.person_id }
+            if has_tombs && store.people.is_tombstoned(pid) { continue }
+            let m = bloodgauge.columnar.parse_top_level_props(e.props_json, sip)
+            let model = prop_str(m, "$$ai_model")
+            let provider = prop_str(m, "$$ai_provider")
+            let itok = prop_u64(m, "$$ai_input_tokens")
+            let otok = prop_u64(m, "$$ai_output_tokens")
+            let lat = prop_f64(m, "$$ai_latency")
+            let trace_id = prop_str(m, "$$ai_trace_id")
+            let cost = compute_cost_usd(model, itok, otok, overrides)
+            count += 1u64
+            tin += itok
+            tout += otok
+            tcost += cost
+            tlat += lat
+            if gens.len() < limit {
+                gens.push(AiGeneration {
+                    ts_ms: e.ts_ms, person_id: pid, model: model, provider: provider,
+                    input_tokens: itok, output_tokens: otok, latency_ms: lat, cost_usd: cost, trace_id: trace_id,
+                })
+            }
+        }
+    }
+    for e in store.mem_rows {
+        if e.event_name != target { continue }
+        let pid = if has_merges { store.people.canonical_readonly(e.person_id) } else { e.person_id }
+        if has_tombs && store.people.is_tombstoned(pid) { continue }
+        let m = bloodgauge.columnar.parse_top_level_props(e.props_json, sip)
+        let model = prop_str(m, "$$ai_model")
+        let provider = prop_str(m, "$$ai_provider")
+        let itok = prop_u64(m, "$$ai_input_tokens")
+        let otok = prop_u64(m, "$$ai_output_tokens")
+        let lat = prop_f64(m, "$$ai_latency")
+        let trace_id = prop_str(m, "$$ai_trace_id")
+        let cost = compute_cost_usd(model, itok, otok, overrides)
+        count += 1u64
+        tin += itok
+        tout += otok
+        tcost += cost
+        tlat += lat
+        if gens.len() < limit {
+            gens.push(AiGeneration {
+                ts_ms: e.ts_ms, person_id: pid, model: model, provider: provider,
+                input_tokens: itok, output_tokens: otok, latency_ms: lat, cost_usd: cost, trace_id: trace_id,
+            })
+        }
+    }
+    let avg_lat = if count > 0u64 { tlat / count.to_f64() } else { 0.0 }
+    (AiOverview {
+        generations: count,
+        total_input_tokens: tin,
+        total_output_tokens: tout,
+        total_cost_usd: tcost,
+        avg_latency_ms: avg_lat,
+    }, gens)
+}
+
+pub fn get_overview(store: bloodgauge.columnar.ProjectStore) -> AiOverview needs { std.sys.Fs } {
+    let (ov, _g) = scan_generations(store, 0u64)
+    ov
+}
+
+pub fn list_generations(store: bloodgauge.columnar.ProjectStore, limit: u64) -> Vec<AiGeneration> needs { std.sys.Fs } {
+    let lim = if limit == 0u64 { 100u64 } else if limit > 1000u64 { 1000u64 } else { limit }
+    let (_ov, g) = scan_generations(store, lim)
+    g
+}

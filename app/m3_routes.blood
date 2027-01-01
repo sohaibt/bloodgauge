@@ -1,0 +1,406 @@
+namespace bloodgauge
+
+priv fn m3_prop_str(m: std.SecureMap<str, str>, key: str) -> str {
+    match m.get_cloned_str(key) {
+        .Some(v) => bloodgauge.columnar.unquote_prop_value(v),
+        .None => "",
+    }
+}
+
+priv fn m3_prop_u64(m: std.SecureMap<str, str>, key: str) -> u64 {
+    std.num.parse_u64(m3_prop_str(m, key)) catch { _ => 0u64 }
+}
+
+priv fn m3_prop_i64(m: std.SecureMap<str, str>, key: str) -> i64 {
+    std.num.parse_i64(m3_prop_str(m, key)) catch { _ => 0i64 }
+}
+
+/// Hook called after `store.ingest_batch` to index M3 product events ($snapshot, $exception, $$heatmap).
+/// Checks event name first so normal analytics events incur zero JSON parsing overhead.
+pub fn index_m3_events(
+    store: bloodgauge.columnar.ProjectStore,
+    raw_events: [bloodgauge.columnar.RawEvent],
+    sip_key: std.crypto.SipKey,
+) needs { std.sys.Fs } {
+    for ev in raw_events {
+        let name = ev.event_name
+        if name != "$$snapshot" && name != "$$exception" && name != "$$$$heatmap" && name != "$$heatmap" && name != "$$autocapture" {
+            continue
+        }
+        let pid = store.people.distinct_to_person.get_cloned_str(ev.distinct_id) ?? 0u64
+        let canon = if pid > 0u64 { store.people.canonical_readonly(pid) } else { 0u64 }
+        let m = bloodgauge.columnar.parse_top_level_props(ev.props_json, sip_key)
+        if name == "$$snapshot" {
+            let sid = m3_prop_str(m, "$$session_id")
+            if sid.is_empty() { sid = m3_prop_str(m, "session_id") }
+            let wid = m3_prop_str(m, "$$window_id")
+            let data = match m.get_cloned_str("$$snapshot_data") {
+                .Some(v) => v,
+                .None => ev.props_json.clone(),
+            }
+            let logs = Vec.new<str>()
+            let cmsg = m3_prop_str(m, "console_log")
+            if !cmsg.is_empty() { logs.push(cmsg) }
+            if !sid.is_empty() {
+                let _ = bloodgauge.replays.append_chunk(store.root_dir, sid, bloodgauge.replays.ReplayChunk {
+                    ts_ms: ev.ts_ms,
+                    person_id: canon,
+                    distinct_id: ev.distinct_id.clone(),
+                    window_id: wid,
+                    data_json: data,
+                    console_logs: logs,
+                })
+            }
+        } else if name == "$$exception" {
+            let etype = m3_prop_str(m, "$$exception_type")
+            if etype.is_empty() { etype = m3_prop_str(m, "type") }
+            if etype.is_empty() { etype = "Error" }
+            let emsg = m3_prop_str(m, "$$exception_message")
+            if emsg.is_empty() { emsg = m3_prop_str(m, "message") }
+            let chunk_id = m3_prop_str(m, "chunk_id")
+            let line = m3_prop_u64(m, "line")
+            let col = m3_prop_u64(m, "col")
+            let _ = bloodgauge.errors.capture_exception(store.root_dir, ev.ts_ms, canon, etype, emsg, chunk_id, line, col)
+        } else {
+            let x_raw = m.get_cloned_str("x")
+            let y_raw = m.get_cloned_str("y")
+            if x_raw.is_some() && y_raw.is_some() {
+                let url = m3_prop_str(m, "$$current_url")
+                if url.is_empty() { url = m3_prop_str(m, "url") }
+                let et = m3_prop_str(m, "event_type")
+                if et.is_empty() { et = if name == "$$autocapture" { "click" } else { "click" } }
+                bloodgauge.heatmaps.record_point(store.root_dir, ev.ts_ms, url, et, m3_prop_i64(m, "x"), m3_prop_i64(m, "y"), canon)
+            }
+        }
+    }
+}
+
+/// Evaluate project-scoped flags (+ eligible surveys) for `/flags/?v=2` and `/decide/?v=3`.
+pub fn eval_flags_v2_json(
+    data_dir: str,
+    store: bloodgauge.columnar.ProjectStore,
+    project_id: str,
+    distinct_id: str,
+    device_id: str,
+    person_props_json: str,
+    group_key: str,
+    group_props_json: str,
+    runtime: str,
+    contexts: Vec<str>,
+    current_url: str,
+    now_ms: i64,
+    sip_key: std.crypto.SipKey,
+) -> str needs { std.sys.Fs } {
+    let flags = bloodgauge.flags.load_project_flags(data_dir, project_id)
+    let raw_pid = store.people.distinct_to_person.get_cloned_str(distinct_id) ?? 0u64
+    let canon_pid = if raw_pid > 0u64 { store.people.canonical_readonly(raw_pid) } else { 0u64 }
+    let p_props = bloodgauge.columnar.parse_top_level_props(person_props_json, sip_key)
+    let g_props = bloodgauge.columnar.parse_top_level_props(group_props_json, sip_key)
+    // Load only cohort bitmaps actually referenced by active flags
+    let cohort_bms = std.SecureMap.with_key<str, bitmap.Roaring>(sip_key)
+    let need_cohorts = false
+    for f in flags {
+        if f.active && f.cohort_id is .Some(cid) && !cid.is_empty() {
+            need_cohorts = true
+            break
+        }
+    }
+    if need_cohorts {
+        let all_cohorts = bloodgauge.insights.load_cohorts(store)
+        for c in all_cohorts {
+            let bm = bloodgauge.insights.resolve_cohort_bitmap(store, c, now_ms)
+            cohort_bms.insert(c.id.lower(), bm)
+        }
+    }
+    let ctx = bloodgauge.flags.EvalCtx {
+        distinct_id: distinct_id.clone(),
+        device_id: device_id.clone(),
+        person_props: p_props,
+        group_key: group_key.clone(),
+        group_props: g_props,
+        runtime: runtime.clone(),
+        contexts: contexts.clone(),
+        cohort_bitmaps: cohort_bms,
+        person_id: canon_pid,
+    }
+    bloodgauge.flags.eval_all_json(flags.view_of(), ctx)
+}
+
+/// Dispatch M3 project-scoped routes under `/api/projects/:id/...`.
+/// Returns `Some(Response)` if the route matched, or `None` to fall through to existing handlers.
+pub fn dispatch_project_m3(
+    data_dir: str,
+    st: bloodgauge.columnar.ProjectStore,
+    proj_id: str,
+    sub: str,
+    method: http.Method,
+    body_bytes: [u8],
+    query: str,
+    actor: str,
+    tnow: i64,
+    sip_key: std.crypto.SipKey,
+) -> Option<http.Response> needs { std.sys.Fs } {
+    // Audit Log
+    if method == http.Method.Get && (sub == "/audit_log" || sub == "/audit_log/") {
+        let lim = std.num.parse_u64(query_param(query, "limit") ?? "100") catch { _ => 100u64 }
+        let items = bloodgauge.audit.list_entries(data_dir, proj_id, lim)
+        return .Some(json_resp(200u16, std.json.encode(items), false))
+    }
+
+    // Feature Flags CRUD & local_evaluation & remote_config
+    if method == http.Method.Get && (sub == "/feature_flags" || sub == "/feature_flags/" || sub == "/feature_flags/local_evaluation" || sub == "/feature_flags/local_evaluation/") {
+        let flags = bloodgauge.flags.load_project_flags(data_dir, proj_id)
+        return .Some(json_resp(200u16, std.json.encode(flags), false))
+    }
+    if method == http.Method.Post && (sub == "/feature_flags" || sub == "/feature_flags/") {
+        let txt = std.text.from_utf8_slice(body_bytes) catch { _ => return .Some(err_json(400u16, "invalid UTF-8", false)) }
+        let f_obj = bloodgauge.flags.parse_and_validate_flag(txt, tnow, sip_key) catch {
+            bloodgauge.flags.FlagError.BadInput { msg } => return .Some(err_json(400u16, msg, false)),
+            _ => return .Some(err_json(400u16, "invalid flag", false)),
+        }
+        let flags = bloodgauge.flags.load_project_flags(data_dir, proj_id)
+        let replaced = false
+        for i in 0..flags.len() {
+            if flags[i].key == f_obj.key {
+                flags[i] = f_obj.clone()
+                replaced = true
+                break
+            }
+        }
+        if !replaced { flags.push(f_obj.clone()) }
+        let _ = bloodgauge.flags.save_project_flags(data_dir, proj_id, flags.view_of()) catch { _ => return .Some(err_json(500u16, "flag save error", false)) }
+        bloodgauge.audit.record(data_dir, proj_id, actor, if replaced { "update" } else { "create" }, "feature_flag", f_obj.key, "rollout=${f_obj.rollout_percentage}% active=${f_obj.active}", tnow)
+        return .Some(json_resp(200u16, std.json.encode(f_obj), false))
+    }
+    if method == http.Method.Delete && sub.starts_with("/feature_flags/") {
+        let raw_k = sub[15..sub.len()].trim()
+        let key = if raw_k.ends_with("/") { raw_k[0..(raw_k.len() - 1u64)].clone() } else { raw_k.clone() }
+        let flags = bloodgauge.flags.load_project_flags(data_dir, proj_id)
+        let next = Vec.new<bloodgauge.flags.FlagDef>()
+        let deleted = false
+        for f in flags {
+            if f.key == key { deleted = true } else { next.push(f.clone()) }
+        }
+        let _ = bloodgauge.flags.save_project_flags(data_dir, proj_id, next.view_of()) catch { _ => return .Some(err_json(500u16, "flag save error", false)) }
+        if deleted {
+            bloodgauge.audit.record(data_dir, proj_id, actor, "delete", "feature_flag", key, "deleted flag", tnow)
+        }
+        return .Some(json_resp(200u16, "{\"deleted\":${if deleted { "true" } else { "false" }}}", false))
+    }
+    if method == http.Method.Get && (sub == "/remote_config" || sub == "/remote_config/") {
+        let flags = bloodgauge.flags.load_project_flags(data_dir, proj_id)
+        let surveys = bloodgauge.surveys.load_surveys(st)
+        return .Some(json_resp(200u16, "{\"flags\":${std.json.encode(flags)},\"surveys\":${std.json.encode(surveys)}}", false))
+    }
+
+    // Experiments CRUD + lifecycle + results
+    if method == http.Method.Get && (sub == "/experiments" || sub == "/experiments/") {
+        let exps = bloodgauge.experiments.load_experiments(st)
+        return .Some(json_resp(200u16, std.json.encode(exps), false))
+    }
+    if method == http.Method.Post && (sub == "/experiments" || sub == "/experiments/") {
+        let txt = std.text.from_utf8_slice(body_bytes) catch { _ => return .Some(err_json(400u16, "invalid UTF-8", false)) }
+        let e_obj = bloodgauge.experiments.parse_and_validate_experiment(txt, tnow, sip_key) catch {
+            bloodgauge.experiments.ExpError.BadInput { msg } => return .Some(err_json(400u16, msg, false)),
+            _ => return .Some(err_json(400u16, "invalid experiment", false)),
+        }
+        let exps = bloodgauge.experiments.load_experiments(st)
+        for ex in exps {
+            if ex.id == e_obj.id { return .Some(err_json(409u16, "experiment id exists", false)) }
+        }
+        exps.push(e_obj.clone())
+        let _ = bloodgauge.experiments.save_experiments(st, exps) catch { _ => return .Some(err_json(500u16, "experiment save error", false)) }
+        bloodgauge.audit.record(data_dir, proj_id, actor, "create", "experiment", e_obj.id, "metric=${e_obj.metric_type} holdout=${e_obj.holdout_pct}%", tnow)
+        return .Some(json_resp(200u16, std.json.encode(e_obj), false))
+    }
+    if sub.starts_with("/experiments/") {
+        let tail = sub[13..sub.len()].clone()
+        let slash = tail.find("/") catch { _ => tail.len() }
+        let eid = tail[0..slash].clone()
+        let action_raw = if slash < tail.len() { tail[(slash + 1u64)..tail.len()].clone() } else { "" }
+        let action = if action_raw.ends_with("/") { action_raw[0..(action_raw.len() - 1u64)].clone() } else { action_raw }
+        let exps = bloodgauge.experiments.load_experiments(st)
+        let idx = exps.len()
+        for i in 0..exps.len() {
+            if exps[i].id == eid { idx = i; break }
+        }
+        if idx == exps.len() { return .Some(err_json(404u16, "experiment not found", false)) }
+        if method == http.Method.Get && action == "results" {
+            let res = bloodgauge.experiments.compute_results(st, exps[idx]) catch {
+                _ => return .Some(err_json(500u16, "experiment eval error", false)),
+            }
+            return .Some(json_resp(200u16, std.json.encode(res), false))
+        }
+        if method == http.Method.Post && !action.is_empty() {
+            let variant_opt = ""
+            if body_bytes.len > 0u64 {
+                if (try std.text.from_utf8_slice(body_bytes)) is .Ok(btxt) {
+                    let bm = bloodgauge.columnar.parse_top_level_props(btxt, sip_key)
+                    variant_opt = m3_prop_str(bm, "variant")
+                }
+            }
+            let updated = bloodgauge.experiments.apply_lifecycle(exps[idx], action, variant_opt, tnow) catch {
+                bloodgauge.experiments.ExpError.BadInput { msg } => return .Some(err_json(400u16, msg, false)),
+                _ => return .Some(err_json(400u16, "invalid action", false)),
+            }
+            exps[idx] = updated.clone()
+            let _ = bloodgauge.experiments.save_experiments(st, exps) catch { _ => return .Some(err_json(500u16, "experiment save error", false)) }
+            bloodgauge.audit.record(data_dir, proj_id, actor, action, "experiment", eid, "status=${updated.status}", tnow)
+            return .Some(json_resp(200u16, std.json.encode(updated), false))
+        }
+    }
+
+    // Surveys CRUD + stats + responses
+    if method == http.Method.Get && (sub == "/surveys" || sub == "/surveys/") {
+        let items = bloodgauge.surveys.load_surveys(st)
+        return .Some(json_resp(200u16, std.json.encode(items), false))
+    }
+    if method == http.Method.Post && (sub == "/surveys" || sub == "/surveys/") {
+        let txt = std.text.from_utf8_slice(body_bytes) catch { _ => return .Some(err_json(400u16, "invalid UTF-8", false)) }
+        let s_obj = bloodgauge.surveys.parse_and_validate_survey(txt, tnow, sip_key) catch {
+            bloodgauge.surveys.SurveyError.BadInput { msg } => return .Some(err_json(400u16, msg, false)),
+            _ => return .Some(err_json(400u16, "invalid survey", false)),
+        }
+        let items = bloodgauge.surveys.load_surveys(st)
+        let replaced = false
+        for i in 0..items.len() {
+            if items[i].id == s_obj.id { items[i] = s_obj.clone(); replaced = true; break }
+        }
+        if !replaced { items.push(s_obj.clone()) }
+        let _ = bloodgauge.surveys.save_surveys(st, items) catch { _ => return .Some(err_json(500u16, "survey save error", false)) }
+        bloodgauge.audit.record(data_dir, proj_id, actor, if replaced { "update" } else { "create" }, "survey", s_obj.id, "limit=${s_obj.responses_limit}", tnow)
+        return .Some(json_resp(200u16, std.json.encode(s_obj), false))
+    }
+    if sub.starts_with("/surveys/") {
+        let tail = sub[9..sub.len()].clone()
+        let slash = tail.find("/") catch { _ => tail.len() }
+        let sid = tail[0..slash].clone()
+        let action_raw = if slash < tail.len() { tail[(slash + 1u64)..tail.len()].clone() } else { "" }
+        let action = if action_raw.ends_with("/") { action_raw[0..(action_raw.len() - 1u64)].clone() } else { action_raw }
+        let items = bloodgauge.surveys.load_surveys(st)
+        let idx = items.len()
+        for i in 0..items.len() {
+            if items[i].id == sid { idx = i; break }
+        }
+        if idx == items.len() { return .Some(err_json(404u16, "survey not found", false)) }
+        if method == http.Method.Get && action == "stats" {
+            let (stat, _rows) = bloodgauge.surveys.compute_stats_and_responses(st, items[idx], 0u64)
+            return .Some(json_resp(200u16, std.json.encode(stat), false))
+        }
+        if method == http.Method.Get && action == "responses" {
+            let (_stat, rows) = bloodgauge.surveys.compute_stats_and_responses(st, items[idx], 500u64)
+            return .Some(json_resp(200u16, std.json.encode(rows), false))
+        }
+        if method == http.Method.Delete {
+            let next = Vec.new<bloodgauge.surveys.SurveyDef>()
+            for s in items { if s.id != sid { next.push(s.clone()) } }
+            let _ = bloodgauge.surveys.save_surveys(st, next) catch { _ => return .Some(err_json(500u16, "survey delete error", false)) }
+            bloodgauge.audit.record(data_dir, proj_id, actor, "delete", "survey", sid, "deleted survey", tnow)
+            return .Some(json_resp(200u16, "{\"deleted\":true}", false))
+        }
+    }
+
+    // Session Replays
+    if method == http.Method.Get && (sub == "/session_recordings" || sub == "/session_recordings/") {
+        let recs = bloodgauge.replays.list_recordings(st)
+        return .Some(json_resp(200u16, std.json.encode(recs), false))
+    }
+    if method == http.Method.Get && sub.starts_with("/session_recordings/") {
+        let tail = sub[20..sub.len()].clone()
+        let slash = tail.find("/") catch { _ => tail.len() }
+        let sid = tail[0..slash].clone()
+        let chunks = bloodgauge.replays.get_session_chunks(st, sid)
+        return .Some(json_resp(200u16, std.json.encode(chunks), false))
+    }
+
+    // Heatmaps
+    if method == http.Method.Get && (sub == "/heatmaps" || sub == "/heatmaps/") {
+        let uf = query_param(query, "url") ?? ""
+        let ef = query_param(query, "type") ?? ""
+        let bins = bloodgauge.heatmaps.query_heatmap(st, uf, ef)
+        return .Some(json_resp(200u16, std.json.encode(bins), false))
+    }
+
+    // Error Tracking Issues & Source Maps
+    if method == http.Method.Get && (sub == "/error_tracking/issues" || sub == "/error_tracking/issues/") {
+        let issues = bloodgauge.errors.load_issues(st.root_dir)
+        return .Some(json_resp(200u16, std.json.encode(issues), false))
+    }
+    if method == http.Method.Patch && sub.starts_with("/error_tracking/issues/") {
+        let raw_fp = sub[23..sub.len()].trim()
+        let fp = if raw_fp.ends_with("/") { raw_fp[0..(raw_fp.len() - 1u64)].clone() } else { raw_fp.clone() }
+        let txt = std.text.from_utf8_slice(body_bytes) catch { _ => return .Some(err_json(400u16, "invalid UTF-8", false)) }
+        let m = bloodgauge.columnar.parse_top_level_props(txt, sip_key)
+        let status = m3_prop_str(m, "status")
+        let assignee = m3_prop_str(m, "assignee")
+        let upd = bloodgauge.errors.update_issue_status(st.root_dir, fp, status, assignee) catch {
+            bloodgauge.errors.IssueError.BadInput { msg } => return .Some(err_json(400u16, msg, false)),
+            bloodgauge.errors.IssueError.NotFound { msg } => return .Some(err_json(404u16, msg, false)),
+            _ => return .Some(err_json(500u16, "issue update error", false)),
+        }
+        bloodgauge.audit.record(data_dir, proj_id, actor, "update", "error_issue", fp, "status=${upd.status}", tnow)
+        return .Some(json_resp(200u16, std.json.encode(upd), false))
+    }
+    if method == http.Method.Post && (sub == "/error_tracking/symbol_sets/bulk_check_upload" || sub == "/error_tracking/symbol_sets/bulk_check_upload/") {
+        let txt = std.text.from_utf8_slice(body_bytes) catch { _ => return .Some(err_json(400u16, "invalid UTF-8", false)) }
+        let m = bloodgauge.columnar.parse_top_level_props(txt, sip_key)
+        let ids_raw = m.get_cloned_str("chunk_ids") ?? "[]"
+        let ids = std.json.decode<Vec<str>>(ids_raw) catch { _ => return .Some(err_json(400u16, "invalid chunk_ids", false)) }
+        let missing = Vec.new<str>()
+        for cid in ids {
+            if !bloodgauge.sourcemap.has_sourcemap(st.root_dir, cid) {
+                missing.push(cid.clone())
+            }
+        }
+        return .Some(json_resp(200u16, "{\"missing_chunk_ids\":${std.json.encode(missing)}}", false))
+    }
+    if method == http.Method.Post && (sub == "/error_tracking/symbol_sets/upload" || sub == "/error_tracking/symbol_sets/upload/") {
+        let txt = std.text.from_utf8_slice(body_bytes) catch { _ => return .Some(err_json(400u16, "invalid UTF-8", false)) }
+        let m = bloodgauge.columnar.parse_top_level_props(txt, sip_key)
+        let cid = m3_prop_str(m, "chunk_id")
+        let sm_json = match m.get_cloned_str("sourcemap") {
+            .Some(v) => v,
+            .None => return .Some(err_json(400u16, "missing sourcemap field", false)),
+        }
+        let n = bloodgauge.sourcemap.store_sourcemap(st.root_dir, cid, sm_json) catch {
+            bloodgauge.sourcemap.MapError.BadInput { msg } => return .Some(err_json(400u16, msg, false)),
+            _ => return .Some(err_json(500u16, "sourcemap save error", false)),
+        }
+        bloodgauge.audit.record(data_dir, proj_id, actor, "upload", "sourcemap", cid, "segments=${n}", tnow)
+        return .Some(json_resp(200u16, "{\"chunk_id\":\"${cid}\",\"segments\":${n}}", false))
+    }
+
+    // AI Observability & Custom Pricing
+    if method == http.Method.Get && (sub == "/ai/pricing" || sub == "/ai/pricing/") {
+        let ov = bloodgauge.ai.load_overrides(st.root_dir)
+        let cat = bloodgauge.ai.default_catalog()
+        return .Some(json_resp(200u16, "{\"catalog\":${std.json.encode(cat)},\"overrides\":${std.json.encode(ov)}}", false))
+    }
+    if method == http.Method.Post && (sub == "/ai/pricing" || sub == "/ai/pricing/") {
+        let txt = std.text.from_utf8_slice(body_bytes) catch { _ => return .Some(err_json(400u16, "invalid UTF-8", false)) }
+        let p = std.json.decode<bloodgauge.ai.ModelPrice>(txt) catch { _ => return .Some(err_json(400u16, "invalid ModelPrice JSON", false)) }
+        let ov = bloodgauge.ai.load_overrides(st.root_dir)
+        let replaced = false
+        for i in 0..ov.len() {
+            if ov[i].model == p.model { ov[i] = p.clone(); replaced = true; break }
+        }
+        if !replaced { ov.push(p.clone()) }
+        let _ = bloodgauge.ai.save_overrides(st.root_dir, ov) catch {
+            bloodgauge.ai.AiError.BadInput { msg } => return .Some(err_json(400u16, msg, false)),
+            _ => return .Some(err_json(500u16, "pricing save error", false)),
+        }
+        bloodgauge.audit.record(data_dir, proj_id, actor, "upsert", "ai_pricing", p.model, "in=${p.input_per_mtok} out=${p.output_per_mtok}", tnow)
+        return .Some(json_resp(200u16, std.json.encode(p), false))
+    }
+    if method == http.Method.Get && (sub == "/ai/overview" || sub == "/ai/overview/") {
+        let ov = bloodgauge.ai.get_overview(st)
+        return .Some(json_resp(200u16, std.json.encode(ov), false))
+    }
+    if method == http.Method.Get && (sub == "/ai/generations" || sub == "/ai/generations/") {
+        let lim = std.num.parse_u64(query_param(query, "limit") ?? "100") catch { _ => 100u64 }
+        let gens = bloodgauge.ai.list_generations(st, lim)
+        return .Some(json_resp(200u16, std.json.encode(gens), false))
+    }
+
+    .None
+}

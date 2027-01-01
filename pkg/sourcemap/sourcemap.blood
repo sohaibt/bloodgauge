@@ -1,0 +1,137 @@
+namespace bloodgauge.sourcemap
+
+@derive(Eq)
+pub enum MapError {
+    BadInput { msg: str }
+    Io { msg: str }
+}
+
+/// Raw Source Map v3 subset parsed from JSON upload.
+@derive(std.Json)
+pub struct SourceMapV3 {
+    pub version: u64 = 3u64
+    pub sources: Vec<str> = []
+    pub names: Vec<str> = []
+    pub mappings: str = ""
+    pub sourcesContent: Vec<str> = []
+}
+
+/// Pre-indexed binary/JSON symbol map persisted to `projects/<id>/maps/<chunk_id>.bgm`.
+@derive(std.Json)
+pub struct SymbolMapIndex {
+    pub chunk_id: str
+    pub sources: Vec<str>
+    pub names: Vec<str>
+    pub segments: Vec<MapSegment>
+    pub sources_content: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ResolvedFrame {
+    pub file: str
+    pub line: u64
+    pub column: u64
+    pub function_name: str
+    pub context_line: str
+}
+
+pub fn is_valid_chunk_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128u64 { return false }
+    let raw = std.bytes.of_str(id)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn maps_dir(store_root: str) -> str {
+    std.path.join(store_root, "maps")
+}
+
+/// Parse a Source Map v3 JSON document and persist the pre-indexed `.bgm` file.
+pub fn store_sourcemap(store_root: str, chunk_id: str, map_json: str) -> u64 needs { std.sys.Fs } fails { MapError } {
+    if !is_valid_chunk_id(chunk_id) {
+        fail MapError.BadInput { msg: "invalid chunk_id" }
+    }
+    let parsed = std.json.decode<SourceMapV3>(map_json) catch {
+        e => fail MapError.BadInput { msg: "invalid sourcemap JSON: ${e}" }
+    }
+    if parsed.version != 3u64 {
+        fail MapError.BadInput { msg: "only source map v3 is supported" }
+    }
+    let segs = decode_mappings(parsed.mappings)
+    let count = segs.len()
+    let idx = SymbolMapIndex {
+        chunk_id: chunk_id.clone(),
+        sources: parsed.sources,
+        names: parsed.names,
+        segments: segs,
+        sources_content: parsed.sourcesContent,
+    }
+    let dir = maps_dir(store_root)
+    let _ = std.sys.Fs.make_dir_all(dir) catch {
+        e => fail MapError.Io { msg: "${e}" }
+    }
+    let path = std.path.join(dir, "${chunk_id}.bgm")
+    let tmp = "${path}.tmp"
+    let encoded = std.json.encode(idx)
+    let _ = std.sys.Fs.write(tmp, std.bytes.of_str(encoded)) catch {
+        e => fail MapError.Io { msg: "${e}" }
+    }
+    let _ = std.sys.Fs.rename(tmp, path) catch {
+        e => fail MapError.Io { msg: "${e}" }
+    }
+    count
+}
+
+pub fn has_sourcemap(store_root: str, chunk_id: str) -> bool needs { std.sys.Fs } {
+    if !is_valid_chunk_id(chunk_id) { return false }
+    let path = std.path.join(maps_dir(store_root), "${chunk_id}.bgm")
+    std.sys.Fs.exists(path) catch { _ => false }
+}
+
+/// Resolve a 1-indexed (line, col) minified position to the nearest preceding original location.
+pub fn resolve_position(store_root: str, chunk_id: str, line_1: u64, col_1: u64) -> Option<ResolvedFrame> needs { std.sys.Fs } {
+    if !is_valid_chunk_id(chunk_id) || line_1 == 0u64 { return .None }
+    let path = std.path.join(maps_dir(store_root), "${chunk_id}.bgm")
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { return .None }
+    let txt = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let idx = std.json.decode<SymbolMapIndex>(txt) catch { _ => return .None }
+    let target_line = line_1 - 1u64
+    let target_col = if col_1 > 0u64 { col_1 - 1u64 } else { 0u64 }
+    let best: Option<MapSegment> = .None
+    for s in idx.segments {
+        if s.gen_line == target_line && s.gen_col <= target_col {
+            best = .Some(s.clone())
+        } else if s.gen_line > target_line {
+            break
+        }
+    }
+    match best {
+        .Some(seg) => {
+            let file = if seg.src_idx < idx.sources.len() { idx.sources[seg.src_idx].clone() } else { "unknown" }
+            let fname = if seg.name_idx >= 0i64 && seg.name_idx.to_u64() < idx.names.len() {
+                idx.names[seg.name_idx.to_u64()].clone()
+            } else {
+                ""
+            }
+            let ctx = ""
+            if seg.src_idx < idx.sources_content.len() {
+                let lines = idx.sources_content[seg.src_idx].lines()
+                if seg.orig_line < lines.len() {
+                    ctx = lines[seg.orig_line].clone()
+                }
+            }
+            .Some(ResolvedFrame {
+                file: file,
+                line: seg.orig_line + 1u64,
+                column: seg.orig_col + 1u64,
+                function_name: fname,
+                context_line: ctx,
+            })
+        },
+        .None => .None,
+    }
+}

@@ -1,0 +1,68 @@
+namespace bloodgauge.audit
+
+/// Immutable append-only audit log entry persisted to `projects/<id>/audit.jsonl`.
+@derive(std.Json)
+pub struct AuditEntry {
+    pub ts_ms: i64
+    pub actor: str
+    pub action: str
+    pub resource_type: str
+    pub resource_id: str
+    pub summary: str
+}
+
+/// Append a single audit event to `<root_dir>/projects/<project_id>/audit.jsonl` with fsync.
+pub fn record(
+    root_dir: str,
+    project_id: str,
+    actor: str,
+    action: str,
+    resource_type: str,
+    resource_id: str,
+    summary: str,
+    ts_ms: i64,
+) needs { std.sys.Fs } {
+    let proj_dir = std.path.join(std.path.join(root_dir, "projects"), project_id)
+    let _ = try std.sys.Fs.make_dir_all(proj_dir)
+    let path = std.path.join(proj_dir, "audit.jsonl")
+    let entry = AuditEntry {
+        ts_ms: ts_ms,
+        actor: if actor.trim().is_empty() { "admin" } else { actor.trim().clone() },
+        action: action.clone(),
+        resource_type: resource_type.clone(),
+        resource_id: resource_id.clone(),
+        summary: summary.clone(),
+    }
+    let line = "${std.json.encode(entry)}\n"
+    let fd = match (try std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)) {
+        .Ok(f) => f,
+        .Err(_) => return,
+    }
+    let sz = std.sys.Fs.size(fd) catch { _ => 0u64 }
+    let _ = try std.sys.Fs.write_at(fd, sz, std.bytes.of_str(line).view_of())
+    let _ = try std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)
+    let _ = try std.sys.Fs.close(move fd)
+}
+
+/// Read the most recent `limit` audit entries (newest first).
+pub fn list_entries(root_dir: str, project_id: str, limit: u64) -> Vec<AuditEntry> needs { std.sys.Fs } {
+    let lim = if limit == 0u64 { 100u64 } else if limit > 1000u64 { 1000u64 } else { limit }
+    let proj_dir = std.path.join(std.path.join(root_dir, "projects"), project_id)
+    let path = std.path.join(proj_dir, "audit.jsonl")
+    if !(std.sys.Fs.exists(path) catch { _ => false }) {
+        return []
+    }
+    let txt = std.sys.Fs.read_text(path) catch { _ => return [] }
+    let lines = txt.lines()
+    let out = Vec.new<AuditEntry>()
+    let i = lines.len()
+    while i > 0u64 && out.len() < lim {
+        i -= 1u64
+        let ln = lines[i].trim()
+        if ln.is_empty() { continue }
+        if (try std.json.decode<AuditEntry>(ln)) is .Ok(e) {
+            out.push(e)
+        }
+    }
+    out
+}

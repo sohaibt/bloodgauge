@@ -1,0 +1,115 @@
+namespace bloodgauge.sourcemap
+
+/// Decoded source map segment mapping (generated_line, generated_col) -> (source_idx, orig_line, orig_col, name_idx).
+@derive(std.Json)
+pub struct MapSegment {
+    pub gen_line: u64
+    pub gen_col: u64
+    pub src_idx: u64
+    pub orig_line: u64
+    pub orig_col: u64
+    pub name_idx: i64
+}
+
+priv fn b64_val(b: u8) -> i64 {
+    if b >= 65u8 && b <= 90u8 { return (b - 65u8).to_i64() }        // A-Z
+    if b >= 97u8 && b <= 122u8 { return (b - 97u8 + 26u8).to_i64() } // a-z
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8 + 52u8).to_i64() }  // 0-9
+    if b == 43u8 { return 62i64 } // +
+    if b == 47u8 { return 63i64 } // /
+    -1i64
+}
+
+/// Decode a single Base64-VLQ signed integer starting at `pos` inside `raw`.
+/// Returns `(value, next_pos)` or `None` on malformed input.
+pub fn decode_vlq_one(raw: [u8], pos: u64) -> Option<(i64, u64)> {
+    let i = pos
+    let result = 0u64
+    let shift = 0u64
+    while i < raw.len {
+        let d = b64_val(raw[i])
+        if d < 0i64 { return .None }
+        i += 1u64
+        let cont = (d & 32i64) != 0i64
+        let chunk = (d & 31i64).to_u64()
+        if shift > 56u64 { return .None }
+        result = result | (chunk << shift)
+        shift += 5u64
+        if !cont {
+            let neg = (result & 1u64) == 1u64
+            let mag = (result >> 1u64).to_i64()
+            let val = if neg { -mag } else { mag }
+            return .Some((val, i))
+        }
+    }
+    .None
+}
+
+/// Decode a Source Map v3 `mappings` string into flat `MapSegment` entries (0-indexed lines/cols).
+pub fn decode_mappings(mappings: str) -> Vec<MapSegment> {
+    let raw = std.bytes.of_str(mappings).view_of()
+    let out = Vec.new<MapSegment>()
+    let gen_line = 0u64
+    let gen_col = 0i64
+    let src_idx = 0i64
+    let orig_line = 0i64
+    let orig_col = 0i64
+    let name_idx = 0i64
+    let pos = 0u64
+
+    while pos < raw.len {
+        let ch = raw[pos]
+        if ch == 59u8 { // ';'
+            gen_line += 1u64
+            gen_col = 0i64
+            pos += 1u64
+            continue
+        }
+        if ch == 44u8 { // ','
+            pos += 1u64
+            continue
+        }
+        let seg_start = pos
+        let vals = Vec.new<i64>()
+        while pos < raw.len && raw[pos] != 44u8 && raw[pos] != 59u8 {
+            match decode_vlq_one(raw, pos) {
+                .Some((v, np)) => {
+                    vals.push(v)
+                    pos = np
+                },
+                .None => {
+                    pos = raw.len
+                    break
+                },
+            }
+        }
+        if pos == seg_start {
+            pos += 1u64
+            continue
+        }
+        if vals.len() >= 1u64 {
+            gen_col += vals[0]
+            if vals.len() >= 4u64 {
+                src_idx += vals[1]
+                orig_line += vals[2]
+                orig_col += vals[3]
+                let n_idx = -1i64
+                if vals.len() >= 5u64 {
+                    name_idx += vals[4]
+                    n_idx = name_idx
+                }
+                if gen_col >= 0i64 && src_idx >= 0i64 && orig_line >= 0i64 && orig_col >= 0i64 {
+                    out.push(MapSegment {
+                        gen_line: gen_line,
+                        gen_col: gen_col.to_u64(),
+                        src_idx: src_idx.to_u64(),
+                        orig_line: orig_line.to_u64(),
+                        orig_col: orig_col.to_u64(),
+                        name_idx: n_idx,
+                    })
+                }
+            }
+        }
+    }
+    out
+}

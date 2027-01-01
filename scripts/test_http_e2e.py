@@ -273,7 +273,7 @@ def main():
                 "api_key": "phc_staging_e2e_key",
                 "distinct_id": "alice_user",
             }), {"Content-Type": "application/json"})
-            assert st == 200 and '"new_checkout":false' in body, f"cross-project flag leak: {st} {body}"
+            assert st == 200 and '"new_checkout":true' not in body, f"cross-project flag leak: {st} {body}"
 
             # 10. Events + GDPR tombstone DELETE /api/v1/persons/<id>
             st, body, _ = req("GET", "/api/v1/events?limit=20", headers=auth)

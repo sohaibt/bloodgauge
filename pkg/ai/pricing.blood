@@ -1,0 +1,58 @@
+namespace bloodgauge.ai
+
+/// Per-model token pricing (USD per 1,000,000 tokens).
+@derive(std.Json)
+pub struct ModelPrice {
+    pub model: str
+    pub provider: str
+    pub input_per_mtok: f64
+    pub output_per_mtok: f64
+}
+
+/// Embedded pricing catalog for major LLM providers (USD per 1M tokens).
+pub fn default_catalog() -> Vec<ModelPrice> {
+    [
+        ModelPrice { model: "gpt-4o", provider: "openai", input_per_mtok: 2.50, output_per_mtok: 10.00 },
+        ModelPrice { model: "gpt-4o-mini", provider: "openai", input_per_mtok: 0.15, output_per_mtok: 0.60 },
+        ModelPrice { model: "gpt-4.1", provider: "openai", input_per_mtok: 2.00, output_per_mtok: 8.00 },
+        ModelPrice { model: "o3-mini", provider: "openai", input_per_mtok: 1.10, output_per_mtok: 4.40 },
+        ModelPrice { model: "claude-3-5-sonnet", provider: "anthropic", input_per_mtok: 3.00, output_per_mtok: 15.00 },
+        ModelPrice { model: "claude-3-7-sonnet", provider: "anthropic", input_per_mtok: 3.00, output_per_mtok: 15.00 },
+        ModelPrice { model: "claude-3-5-haiku", provider: "anthropic", input_per_mtok: 0.80, output_per_mtok: 4.00 },
+        ModelPrice { model: "claude-sonnet-4", provider: "anthropic", input_per_mtok: 3.00, output_per_mtok: 15.00 },
+        ModelPrice { model: "claude-opus-4", provider: "anthropic", input_per_mtok: 15.00, output_per_mtok: 75.00 },
+        ModelPrice { model: "gemini-2.5-pro", provider: "google", input_per_mtok: 1.25, output_per_mtok: 10.00 },
+        ModelPrice { model: "gemini-2.5-flash", provider: "google", input_per_mtok: 0.15, output_per_mtok: 0.60 },
+        ModelPrice { model: "gemini-2.0-flash", provider: "google", input_per_mtok: 0.10, output_per_mtok: 0.40 },
+        ModelPrice { model: "grok-3", provider: "xai", input_per_mtok: 3.00, output_per_mtok: 15.00 },
+        ModelPrice { model: "grok-3-mini", provider: "xai", input_per_mtok: 0.30, output_per_mtok: 0.50 },
+        ModelPrice { model: "deepseek-chat", provider: "deepseek", input_per_mtok: 0.27, output_per_mtok: 1.10 },
+        ModelPrice { model: "deepseek-reasoner", provider: "deepseek", input_per_mtok: 0.55, output_per_mtok: 2.19 },
+        ModelPrice { model: "llama-3.3-70b", provider: "meta", input_per_mtok: 0.59, output_per_mtok: 0.79 },
+        ModelPrice { model: "mistral-large", provider: "mistral", input_per_mtok: 2.00, output_per_mtok: 6.00 },
+    ]
+}
+
+/// Resolve price for a model (custom overrides checked first, then prefix/exact catalog match).
+pub fn lookup_price(model: str, overrides: [ModelPrice]) -> Option<ModelPrice> {
+    let m = model.lower().trim()
+    for p in overrides {
+        if m == p.model.lower().trim() { return .Some(p.clone()) }
+    }
+    let cat = default_catalog()
+    for p in cat {
+        if m == p.model { return .Some(p.clone()) }
+    }
+    for p in cat {
+        if m.starts_with(p.model) { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Calculate generation USD cost from token counts.
+pub fn compute_cost_usd(model: str, input_tokens: u64, output_tokens: u64, overrides: [ModelPrice]) -> f64 {
+    match lookup_price(model, overrides) {
+        .Some(p) => (input_tokens.to_f64() * p.input_per_mtok + output_tokens.to_f64() * p.output_per_mtok) / 1_000_000.0,
+        .None => 0.0,
+    }
+}

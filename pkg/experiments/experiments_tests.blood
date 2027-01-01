@@ -1,0 +1,21 @@
+namespace bloodgauge.experiments
+
+test "experiments: norm_cdf, funnel_stats, mean_stats, ratio_stats" {
+    let c0 = norm_cdf(0.0)
+    assert(c0 > 0.499 && c0 < 0.501)
+    let c196 = norm_cdf(1.959963984540054)
+    assert(c196 > 0.974 && c196 < 0.976)
+
+    // Funnel: 50/200 (25%) vs 20/200 (10%) -> strongly significant
+    let (pt, pc, lift, pv, wp, _lo, _hi) = funnel_stats(50u64, 200u64, 20u64, 200u64)
+    assert(pt > 0.24 && pt < 0.26)
+    assert(pc > 0.09 && pc < 0.11)
+    assert(lift > 1.4 && lift < 1.6)
+    assert(pv < 0.001)
+    assert(wp > 0.99)
+
+    // Delta-method ratio: positive variance and R = sx/sy
+    let (r, v) = ratio_var_delta(4u64, 10.0, 30.0, 5.0, 7.0, 14.0)
+    assert(r > 1.99 && r < 2.01)
+    assert(v > 0.0)
+}

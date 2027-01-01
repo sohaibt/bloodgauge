@@ -1,0 +1,442 @@
+namespace bloodgauge.experiments
+
+@derive(Eq)
+pub enum ExpError {
+    BadInput { msg: str }
+    Io { msg: str }
+    NotFound { msg: str }
+}
+
+/// Experiment definition persisted to `projects/<id>/experiments.json`.
+@derive(std.Json)
+pub struct Experiment {
+    pub id: str
+    pub name: str
+    pub feature_flag_key: str
+    pub status: str
+    pub metric_type: str
+    pub exposure_event: str
+    pub goal_event: str
+    pub denom_event: str
+    pub value_prop: str
+    pub holdout_pct: u64
+    pub variants: Vec<str>
+    pub shipped_variant: Option<str> = .None
+    pub created_at_ms: i64
+    pub updated_at_ms: i64
+    pub started_at_ms: Option<i64> = .None
+    pub ended_at_ms: Option<i64> = .None
+}
+
+@derive(std.Json)
+pub struct VariantResult {
+    pub variant: str
+    pub users: u64
+    pub conversions: u64
+    pub value: f64
+    pub denominator: f64
+    pub variance: f64
+    pub lift_vs_control: f64
+    pub p_value: f64
+    pub win_probability: f64
+    pub credible_interval_low: f64
+    pub credible_interval_high: f64
+    pub significant: bool
+}
+
+@derive(std.Json)
+pub struct ExperimentResults {
+    pub experiment_id: str
+    pub metric_type: str
+    pub control_variant: str
+    pub holdout_excluded_users: u64
+    pub variants: Vec<VariantResult>
+}
+
+pub fn is_valid_id(id: str) -> bool {
+    bloodgauge.flags.is_valid_key(id)
+}
+
+pub fn is_valid_metric_type(t: str) -> bool {
+    match t.lower() {
+        "funnel" | "mean" | "ratio" => true,
+        _ => false,
+    }
+}
+
+pub fn parse_and_validate_experiment(raw_json: str, now_ms: i64, sip_key: std.crypto.SipKey) -> Experiment fails { ExpError } {
+    let m = bloodgauge.columnar.parse_top_level_props(raw_json, sip_key)
+    let allowed: Vec<str> = [
+        "id", "name", "feature_flag_key", "status", "metric_type",
+        "exposure_event", "goal_event", "denom_event", "value_prop",
+        "holdout_pct", "variants", "shipped_variant",
+    ]
+    let bad = ""
+    let _ = m.for_each { k, _v =>
+        if !allowed.contains(k) { bad = k.clone() }
+    }
+    if !bad.is_empty() {
+        fail ExpError.BadInput { msg: "unknown experiment field: ${bad}" }
+    }
+    let id = match m.get_cloned_str("id") {
+        .Some(v) => bloodgauge.columnar.unquote_prop_value(v),
+        .None => "",
+    }
+    if !is_valid_id(id) {
+        fail ExpError.BadInput { msg: "invalid experiment id" }
+    }
+    let name = match m.get_cloned_str("name") {
+        .Some(v) => bloodgauge.columnar.unquote_prop_value(v),
+        .None => id.clone(),
+    }
+    let fk = match m.get_cloned_str("feature_flag_key") {
+        .Some(v) => bloodgauge.columnar.unquote_prop_value(v),
+        .None => "exp_${id}",
+    }
+    if !is_valid_id(fk) {
+        fail ExpError.BadInput { msg: "invalid feature_flag_key" }
+    }
+    let mtype = match m.get_cloned_str("metric_type") {
+        .Some(v) => bloodgauge.columnar.unquote_prop_value(v).lower(),
+        .None => "funnel",
+    }
+    if !is_valid_metric_type(mtype) {
+        fail ExpError.BadInput { msg: "metric_type must be funnel, mean, or ratio" }
+    }
+    let holdout = match m.get_cloned_str("holdout_pct") {
+        .Some(v) => std.num.parse_u64(bloodgauge.columnar.unquote_prop_value(v)) catch {
+            _ => fail ExpError.BadInput { msg: "invalid holdout_pct" }
+        },
+        .None => 0u64,
+    }
+    if holdout > 90u64 {
+        fail ExpError.BadInput { msg: "holdout_pct must be 0..90" }
+    }
+    let variants = match m.get_cloned_str("variants") {
+        .Some(vj) => std.json.decode<Vec<str>>(vj) catch { _ => fail ExpError.BadInput { msg: "invalid variants array" } },
+        .None => { let dv: Vec<str> = ["control", "test"]; dv },
+    }
+    if variants.len() < 2u64 {
+        fail ExpError.BadInput { msg: "experiment requires at least 2 variants" }
+    }
+    let exposure = match m.get_cloned_str("exposure_event") {
+        .Some(v) => bloodgauge.columnar.unquote_prop_value(v),
+        .None => "$$feature_flag_called",
+    }
+    let goal = match m.get_cloned_str("goal_event") {
+        .Some(v) => bloodgauge.columnar.unquote_prop_value(v),
+        .None => "",
+    }
+    if goal.trim().is_empty() {
+        fail ExpError.BadInput { msg: "goal_event is required" }
+    }
+    let denom = match m.get_cloned_str("denom_event") {
+        .Some(v) => bloodgauge.columnar.unquote_prop_value(v),
+        .None => "",
+    }
+    if mtype == "ratio" && denom.trim().is_empty() {
+        fail ExpError.BadInput { msg: "denom_event is required for ratio metric" }
+    }
+    let vprop = match m.get_cloned_str("value_prop") {
+        .Some(v) => bloodgauge.columnar.unquote_prop_value(v),
+        .None => "",
+    }
+    Experiment {
+        id: id,
+        name: name,
+        feature_flag_key: fk,
+        status: "draft",
+        metric_type: mtype,
+        exposure_event: exposure,
+        goal_event: goal,
+        denom_event: denom,
+        value_prop: vprop,
+        holdout_pct: holdout,
+        variants: variants,
+        shipped_variant: .None,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+        started_at_ms: .None,
+        ended_at_ms: .None,
+    }
+}
+
+pub fn load_experiments(store: bloodgauge.columnar.ProjectStore) -> Vec<Experiment> needs { std.sys.Fs } {
+    let path = std.path.join(store.root_dir, "experiments.json")
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { return [] }
+    let txt = std.sys.Fs.read_text(path) catch { _ => return [] }
+    std.json.decode<Vec<Experiment>>(txt) catch { _ => [] }
+}
+
+pub fn save_experiments(store: bloodgauge.columnar.ProjectStore, exps: Vec<Experiment>) needs { std.sys.Fs } fails { ExpError } {
+    let path = std.path.join(store.root_dir, "experiments.json")
+    let tmp = "${path}.tmp"
+    let data = std.json.encode(exps)
+    let _ = std.sys.Fs.write(tmp, std.bytes.of_str(data)) catch {
+        e => fail ExpError.Io { msg: "${e}" }
+    }
+    let _ = std.sys.Fs.rename(tmp, path) catch {
+        e => fail ExpError.Io { msg: "${e}" }
+    }
+}
+
+/// Apply a lifecycle action (`launch`, `pause`, `resume`, `end`, `ship_variant`, `archive`).
+pub fn apply_lifecycle(e: Experiment, action: str, variant_opt: str, now_ms: i64) -> Experiment fails { ExpError } {
+    let next = e.clone()
+    next.updated_at_ms = now_ms
+    match action.lower() {
+        "launch" => {
+            next.status = "running"
+            if next.started_at_ms is .None { next.started_at_ms = .Some(now_ms) }
+        },
+        "pause" => { next.status = "paused" },
+        "resume" => { next.status = "running" },
+        "end" => {
+            next.status = "ended"
+            next.ended_at_ms = .Some(now_ms)
+        },
+        "ship_variant" => {
+            if variant_opt.trim().is_empty() || !next.variants.contains(variant_opt.trim()) {
+                fail ExpError.BadInput { msg: "invalid variant for ship_variant" }
+            }
+            next.status = "shipped"
+            next.shipped_variant = .Some(variant_opt.trim().clone())
+            next.ended_at_ms = .Some(now_ms)
+        },
+        "archive" => { next.status = "archived" },
+        _ => fail ExpError.BadInput { msg: "unknown lifecycle action: ${action}" },
+    }
+    next
+}
+
+/// Per-user accumulator for experiment analysis.
+struct UserAcc {
+    variant: str
+    exposed: bool
+    goal_hits: f64
+    denom_hits: f64
+}
+
+priv fn in_holdout(exp: Experiment, canonical_pid: u64) -> bool {
+    if exp.holdout_pct == 0u64 { return false }
+    let h = bloodgauge.flags.posthog_hash("holdout_${exp.id}", "${canonical_pid}", "")
+    h < (exp.holdout_pct.to_f64() / 100.0)
+}
+
+priv fn extract_prop_num(props_json: str, key: str, sip_key: std.crypto.SipKey) -> f64 {
+    if key.is_empty() { return 1.0 }
+    let m = bloodgauge.columnar.parse_top_level_props(props_json, sip_key)
+    match m.get_cloned_str(key) {
+        .Some(raw) => {
+            let s = bloodgauge.columnar.unquote_prop_value(raw)
+            std.num.parse_f64(s) catch { _ => 0.0 }
+        },
+        .None => 0.0,
+    }
+}
+
+priv fn extract_prop_str(props_json: str, key: str, sip_key: std.crypto.SipKey) -> str {
+    let m = bloodgauge.columnar.parse_top_level_props(props_json, sip_key)
+    match m.get_cloned_str(key) {
+        .Some(raw) => bloodgauge.columnar.unquote_prop_value(raw),
+        .None => "",
+    }
+}
+
+priv fn acc_event(
+    mut users: std.SecureMap<str, UserAcc>,
+    exp: Experiment,
+    variant_prop_key: str,
+    pid: u64,
+    ev_name: str,
+    props_json: str,
+    sip_key: std.crypto.SipKey,
+) {
+    let k = "${pid}"
+    let prev = users.get_cloned_str(k)
+    let acc = match prev {
+        .Some(a) => a,
+        .None => UserAcc { variant: "", exposed: false, goal_hits: 0.0, denom_hits: 0.0 },
+    }
+    if ev_name == exp.exposure_event {
+        let fv = extract_prop_str(props_json, variant_prop_key, sip_key)
+        if !fv.is_empty() && exp.variants.contains(fv) {
+            acc.variant = fv
+            acc.exposed = true
+        } else if exp.exposure_event != "$$feature_flag_called" {
+            let v2 = extract_prop_str(props_json, "variant", sip_key)
+            if !v2.is_empty() && exp.variants.contains(v2) {
+                acc.variant = v2
+                acc.exposed = true
+            }
+        }
+    }
+    if ev_name == exp.goal_event {
+        if exp.metric_type == "funnel" {
+            acc.goal_hits = 1.0
+        } else {
+            acc.goal_hits += extract_prop_num(props_json, exp.value_prop, sip_key)
+        }
+    }
+    if exp.metric_type == "ratio" && ev_name == exp.denom_event {
+        acc.denom_hits += 1.0
+    }
+    users.insert(k, acc)
+}
+
+/// Evaluate experiment results across partitions + memtable, honoring canonical merged PIDs,
+/// GDPR tombstones, and holdout groups.
+pub fn compute_results(store: bloodgauge.columnar.ProjectStore, exp: Experiment) -> ExperimentResults needs { std.sys.Fs } fails { ExpError } {
+    let sip = store.sip_key
+    let has_tombs = !store.people.tombstoned.is_empty()
+    let has_merges = store.people.has_merges
+    let users = std.SecureMap.with_key<str, UserAcc>(sip)
+    let v_prop_key = "$$feature/${exp.feature_flag_key}"
+    let alt_v_key = "variant"
+
+    // Scan partitions
+    for p in store.parts {
+        let evs = bloodgauge.columnar.read_part_all_mem_rows(p.path) catch { _ => continue }
+        for e in evs {
+            if e.event_name != exp.exposure_event && e.event_name != exp.goal_event && (exp.metric_type != "ratio" || e.event_name != exp.denom_event) {
+                continue
+            }
+            let pid = if has_merges { store.people.canonical_readonly(e.person_id) } else { e.person_id }
+            if has_tombs && store.people.is_tombstoned(pid) { continue }
+            // Check exposure with either $feature/<flag> or variant property
+            let k = "${pid}"
+            let acc = match users.get_cloned_str(k) {
+                .Some(a) => a,
+                .None => UserAcc { variant: "", exposed: false, goal_hits: 0.0, denom_hits: 0.0 },
+            }
+            if e.event_name == exp.exposure_event {
+                let fv = extract_prop_str(e.props_json, v_prop_key, sip)
+                if !fv.is_empty() && exp.variants.contains(fv) {
+                    acc.variant = fv
+                    acc.exposed = true
+                } else {
+                    let v2 = extract_prop_str(e.props_json, alt_v_key, sip)
+                    if !v2.is_empty() && exp.variants.contains(v2) {
+                        acc.variant = v2
+                        acc.exposed = true
+                    }
+                }
+            }
+            if e.event_name == exp.goal_event {
+                if exp.metric_type == "funnel" {
+                    acc.goal_hits = 1.0
+                } else {
+                    acc.goal_hits += extract_prop_num(e.props_json, exp.value_prop, sip)
+                }
+            }
+            if exp.metric_type == "ratio" && e.event_name == exp.denom_event {
+                acc.denom_hits += 1.0
+            }
+            users.insert(k, acc)
+        }
+    }
+
+    // Scan memtable
+    for e in store.mem_rows {
+        if e.event_name != exp.exposure_event && e.event_name != exp.goal_event && (exp.metric_type != "ratio" || e.event_name != exp.denom_event) {
+            continue
+        }
+        let pid = if has_merges { store.people.canonical_readonly(e.person_id) } else { e.person_id }
+        if has_tombs && store.people.is_tombstoned(pid) { continue }
+        acc_event(mut users, exp, v_prop_key, pid, e.event_name, e.props_json, sip)
+    }
+
+    let n_vars = exp.variants.len()
+    let u_cnt = Vec.filled<u64>(n_vars, 0u64)
+    let k_cnt = Vec.filled<u64>(n_vars, 0u64)
+    let sx = Vec.filled<f64>(n_vars, 0.0)
+    let sx2 = Vec.filled<f64>(n_vars, 0.0)
+    let sy = Vec.filled<f64>(n_vars, 0.0)
+    let sy2 = Vec.filled<f64>(n_vars, 0.0)
+    let sxy = Vec.filled<f64>(n_vars, 0.0)
+    let holdout_excluded = 0u64
+
+    let _ = users.for_each { k_str, acc =>
+        if !acc.exposed || acc.variant.is_empty() { return }
+        let pid = std.num.parse_u64(k_str) catch { _ => 0u64 }
+        if in_holdout(exp, pid) {
+            holdout_excluded += 1u64
+            return
+        }
+        let idx = n_vars
+        for i in 0..n_vars {
+            if exp.variants[i] == acc.variant { idx = i; break }
+        }
+        if idx == n_vars { return }
+        u_cnt[idx] += 1u64
+        if acc.goal_hits > 0.0 { k_cnt[idx] += 1u64 }
+        let x = acc.goal_hits
+        let y = acc.denom_hits
+        sx[idx] += x
+        sx2[idx] += x * x
+        sy[idx] += y
+        sy2[idx] += y * y
+        sxy[idx] += x * y
+    }
+
+    let out = Vec.new<VariantResult>()
+    let ctrl_name = exp.variants[0].clone()
+    for i in 0..n_vars {
+        let vname = exp.variants[i].clone()
+        let val = 0.0
+        let denom = 0.0
+        let var_v = 0.0
+        let lift = 0.0
+        let p_val = 1.0
+        let win_p = 0.5
+        let lo = 0.0
+        let hi = 0.0
+        if exp.metric_type == "funnel" {
+            let (pt, _pc, lf, pv, wp, cl, ch) = funnel_stats(k_cnt[i], u_cnt[i], k_cnt[0], u_cnt[0])
+            val = pt
+            denom = u_cnt[i].to_f64()
+            var_v = if u_cnt[i] > 0u64 { pt * (1.0 - pt) / u_cnt[i].to_f64() } else { 0.0 }
+            if i > 0u64 { lift = lf; p_val = pv; win_p = wp; lo = cl; hi = ch }
+        } else if exp.metric_type == "mean" {
+            let (mt, _mc, lf, pv, wp, cl, ch) = mean_stats(u_cnt[i], sx[i], sx2[i], u_cnt[0], sx[0], sx2[0])
+            val = mt
+            denom = u_cnt[i].to_f64()
+            let nt = u_cnt[i].to_f64()
+            var_v = if nt > 1.0 {
+                let ss = sx2[i] - sx[i] * sx[i] / nt
+                if ss > 0.0 { ss / (nt - 1.0) } else { 0.0 }
+            } else { 0.0 }
+            if i > 0u64 { lift = lf; p_val = pv; win_p = wp; lo = cl; hi = ch }
+        } else {
+            let (rt, _rc, lf, pv, wp, cl, ch, vt, _vc) = ratio_stats(
+                u_cnt[i], sx[i], sx2[i], sy[i], sy2[i], sxy[i],
+                u_cnt[0], sx[0], sx2[0], sy[0], sy2[0], sxy[0],
+            )
+            val = rt
+            denom = sy[i]
+            var_v = vt
+            if i > 0u64 { lift = lf; p_val = pv; win_p = wp; lo = cl; hi = ch }
+        }
+        out.push(VariantResult {
+            variant: vname,
+            users: u_cnt[i],
+            conversions: k_cnt[i],
+            value: val,
+            denominator: denom,
+            variance: var_v,
+            lift_vs_control: lift,
+            p_value: p_val,
+            win_probability: win_p,
+            credible_interval_low: lo,
+            credible_interval_high: hi,
+            significant: i > 0u64 && p_val < 0.05,
+        })
+    }
+    ExperimentResults {
+        experiment_id: exp.id.clone(),
+        metric_type: exp.metric_type.clone(),
+        control_variant: ctrl_name,
+        holdout_excluded_users: holdout_excluded,
+        variants: out,
+    }
+}

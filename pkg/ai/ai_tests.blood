@@ -1,0 +1,11 @@
+namespace bloodgauge.ai
+
+test "ai: pricing catalog and custom overrides" {
+    let empty: Vec<ModelPrice> = []
+    let c = compute_cost_usd("gpt-4o", 1_000_000u64, 1_000_000u64, empty.view_of())
+    assert(c > 12.49 && c < 12.51)
+
+    let custom: Vec<ModelPrice> = [ModelPrice { model: "my-local", provider: "local", input_per_mtok: 1.0, output_per_mtok: 2.0 }]
+    let c2 = compute_cost_usd("my-local", 500_000u64, 500_000u64, custom.view_of())
+    assert(c2 > 1.49 && c2 < 1.51)
+}

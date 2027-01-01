@@ -1,0 +1,105 @@
+namespace bloodgauge.heatmaps
+
+/// Daily binned heatmap point persisted to `projects/<id>/heat/<ymd>.bgh`.
+@derive(std.Json)
+pub struct HeatPoint {
+    pub url: str
+    pub event_type: str
+    pub x_bin: i64
+    pub y_bin: i64
+    pub count: u64
+    pub person_id: u64
+}
+
+@derive(std.Json)
+pub struct HeatBin {
+    pub x: i64
+    pub y: i64
+    pub count: u64
+    pub event_type: str
+}
+
+priv fn ymd_from_ms(ts_ms: i64) -> str {
+    let day = ts_ms / 86_400_000i64
+    "${day}"
+}
+
+pub fn heat_dir(store_root: str) -> str {
+    std.path.join(store_root, "heat")
+}
+
+/// Record a heatmap interaction (click, rageclick, scroll, mousemove) binned to 16px cells.
+pub fn record_point(
+    store_root: str,
+    ts_ms: i64,
+    url: str,
+    event_type: str,
+    x: i64,
+    y: i64,
+    person_id: u64,
+) needs { std.sys.Fs } {
+    let dir = heat_dir(store_root)
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let ymd = ymd_from_ms(ts_ms)
+    let path = std.path.join(dir, "${ymd}.bgh")
+    let pt = HeatPoint {
+        url: url.clone(),
+        event_type: if event_type.is_empty() { "click" } else { event_type.clone() },
+        x_bin: (x / 16i64) * 16i64,
+        y_bin: (y / 16i64) * 16i64,
+        count: 1u64,
+        person_id: person_id,
+    }
+    let line = "${std.json.encode(pt)}\n"
+    let fd = match (try std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)) {
+        .Ok(f) => f,
+        .Err(_) => return,
+    }
+    let sz = std.sys.Fs.size(fd) catch { _ => 0u64 }
+    let _ = try std.sys.Fs.write_at(fd, sz, std.bytes.of_str(line).view_of())
+    let _ = try std.sys.Fs.close(move fd)
+}
+
+/// Aggregate heatmap bins for a URL (optionally filtered by event_type), honoring GDPR tombstones.
+pub fn query_heatmap(
+    store: bloodgauge.columnar.ProjectStore,
+    url_filter: str,
+    event_type_filter: str,
+) -> Vec<HeatBin> needs { std.sys.Fs } {
+    let dir = heat_dir(store.root_dir)
+    if !(std.sys.Fs.exists(dir) catch { _ => false }) { return [] }
+    let entries = std.sys.Fs.list(dir) catch { _ => return [] }
+    let has_tombs = !store.people.tombstoned.is_empty()
+    let has_merges = store.people.has_merges
+    let bins = std.SecureMap.with_key<str, HeatBin>(store.sip_key)
+    for ent in entries {
+        let name = ent.name.clone()
+        if !name.ends_with(".bgh") { continue }
+        let path = std.path.join(dir, name)
+        let txt = std.sys.Fs.read_text(path) catch { _ => continue }
+        for line in txt.lines() {
+            let ln = line.trim()
+            if ln.is_empty() { continue }
+            if (try std.json.decode<HeatPoint>(ln)) is .Ok(pt) {
+                let pid = if has_merges { store.people.canonical_readonly(pt.person_id) } else { pt.person_id }
+                if has_tombs && store.people.is_tombstoned(pid) { continue }
+                if !url_filter.is_empty() && !pt.url.contains(url_filter) { continue }
+                if !event_type_filter.is_empty() && pt.event_type != event_type_filter { continue }
+                let k = "${pt.event_type}:${pt.x_bin}:${pt.y_bin}"
+                match bins.get_cloned_str(k) {
+                    .Some(existing) => {
+                        let e2 = existing.clone()
+                        e2.count += pt.count
+                        bins.insert(k, e2)
+                    },
+                    .None => {
+                        bins.insert(k, HeatBin { x: pt.x_bin, y: pt.y_bin, count: pt.count, event_type: pt.event_type.clone() })
+                    },
+                }
+            }
+        }
+    }
+    let out = Vec.new<HeatBin>()
+    let _ = bins.for_each { _k, v => out.push(v.clone()) }
+    out
+}

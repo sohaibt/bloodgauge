@@ -1,0 +1,284 @@
+namespace bloodgauge.surveys
+
+@derive(Eq)
+pub enum SurveyError {
+    BadInput { msg: str }
+    Io { msg: str }
+    NotFound { msg: str }
+}
+
+@derive(std.Json)
+pub struct SurveyDef {
+    pub id: str
+    pub name: str
+    pub active: bool
+    pub survey_type: str
+    pub questions_json: str
+    pub url_match: str
+    pub selector_match: str
+    pub event_trigger: str
+    pub prop_key: str
+    pub prop_val: str
+    pub rollout_percentage: u64
+    pub responses_limit: u64
+    pub created_at_ms: i64
+    pub updated_at_ms: i64
+}
+
+@derive(std.Json)
+pub struct SurveyStats {
+    pub survey_id: str
+    pub shown: u64
+    pub dismissed: u64
+    pub responses: u64
+    pub response_rate: f64
+    pub limit_reached: bool
+}
+
+@derive(std.Json)
+pub struct SurveyResponseRow {
+    pub ts_ms: i64
+    pub person_id: u64
+    pub distinct_id: str
+    pub response: str
+}
+
+pub fn parse_and_validate_survey(raw_json: str, now_ms: i64, sip_key: std.crypto.SipKey) -> SurveyDef fails { SurveyError } {
+    let m = bloodgauge.columnar.parse_top_level_props(raw_json, sip_key)
+    let allowed: Vec<str> = [
+        "id", "name", "active", "survey_type", "type", "questions_json", "questions",
+        "url_match", "selector_match", "event_trigger", "prop_key", "prop_val",
+        "rollout_percentage", "responses_limit",
+    ]
+    let bad = ""
+    let _ = m.for_each { k, _v =>
+        if !allowed.contains(k) { bad = k.clone() }
+    }
+    if !bad.is_empty() {
+        fail SurveyError.BadInput { msg: "unknown survey field: ${bad}" }
+    }
+    let id = match m.get_cloned_str("id") {
+        .Some(v) => bloodgauge.columnar.unquote_prop_value(v),
+        .None => "",
+    }
+    if !bloodgauge.flags.is_valid_key(id) {
+        fail SurveyError.BadInput { msg: "invalid survey id" }
+    }
+    let name = match m.get_cloned_str("name") {
+        .Some(v) => bloodgauge.columnar.unquote_prop_value(v),
+        .None => id.clone(),
+    }
+    let active = match m.get_cloned_str("active") {
+        .Some(v) => bloodgauge.columnar.unquote_prop_value(v).lower() == "true",
+        .None => true,
+    }
+    let stype = match m.get_cloned_str("survey_type") {
+        .Some(v) => bloodgauge.columnar.unquote_prop_value(v).lower(),
+        .None => match m.get_cloned_str("type") {
+            .Some(v2) => bloodgauge.columnar.unquote_prop_value(v2).lower(),
+            .None => "popover",
+        },
+    }
+    if stype != "popover" && stype != "api" && stype != "widget" {
+        fail SurveyError.BadInput { msg: "survey_type must be popover, api, or widget" }
+    }
+    let qjson = match m.get_cloned_str("questions_json") {
+        .Some(v) => bloodgauge.columnar.unquote_prop_value(v),
+        .None => match m.get_cloned_str("questions") {
+            .Some(v2) => v2,
+            .None => "[]",
+        },
+    }
+    let rollout = match m.get_cloned_str("rollout_percentage") {
+        .Some(v) => std.num.parse_u64(bloodgauge.columnar.unquote_prop_value(v)) catch {
+            _ => fail SurveyError.BadInput { msg: "invalid rollout_percentage" }
+        },
+        .None => 100u64,
+    }
+    if rollout > 100u64 {
+        fail SurveyError.BadInput { msg: "rollout_percentage must be 0..100" }
+    }
+    let limit = match m.get_cloned_str("responses_limit") {
+        .Some(v) => std.num.parse_u64(bloodgauge.columnar.unquote_prop_value(v)) catch {
+            _ => fail SurveyError.BadInput { msg: "invalid responses_limit" }
+        },
+        .None => 0u64,
+    }
+    SurveyDef {
+        id: id,
+        name: name,
+        active: active,
+        survey_type: stype,
+        questions_json: qjson,
+        url_match: match m.get_cloned_str("url_match") { .Some(v) => bloodgauge.columnar.unquote_prop_value(v), .None => "" },
+        selector_match: match m.get_cloned_str("selector_match") { .Some(v) => bloodgauge.columnar.unquote_prop_value(v), .None => "" },
+        event_trigger: match m.get_cloned_str("event_trigger") { .Some(v) => bloodgauge.columnar.unquote_prop_value(v), .None => "" },
+        prop_key: match m.get_cloned_str("prop_key") { .Some(v) => bloodgauge.columnar.unquote_prop_value(v), .None => "" },
+        prop_val: match m.get_cloned_str("prop_val") { .Some(v) => bloodgauge.columnar.unquote_prop_value(v), .None => "" },
+        rollout_percentage: rollout,
+        responses_limit: limit,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    }
+}
+
+pub fn load_surveys(store: bloodgauge.columnar.ProjectStore) -> Vec<SurveyDef> needs { std.sys.Fs } {
+    let path = std.path.join(store.root_dir, "surveys.json")
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { return [] }
+    let txt = std.sys.Fs.read_text(path) catch { _ => return [] }
+    std.json.decode<Vec<SurveyDef>>(txt) catch { _ => [] }
+}
+
+pub fn save_surveys(store: bloodgauge.columnar.ProjectStore, surveys: Vec<SurveyDef>) needs { std.sys.Fs } fails { SurveyError } {
+    let path = std.path.join(store.root_dir, "surveys.json")
+    let tmp = "${path}.tmp"
+    let data = std.json.encode(surveys)
+    let _ = std.sys.Fs.write(tmp, std.bytes.of_str(data)) catch {
+        e => fail SurveyError.Io { msg: "${e}" }
+    }
+    let _ = std.sys.Fs.rename(tmp, path) catch {
+        e => fail SurveyError.Io { msg: "${e}" }
+    }
+}
+
+priv fn get_prop(props_json: str, key: str, sip: std.crypto.SipKey) -> str {
+    let m = bloodgauge.columnar.parse_top_level_props(props_json, sip)
+    match m.get_cloned_str(key) {
+        .Some(v) => bloodgauge.columnar.unquote_prop_value(v),
+        .None => "",
+    }
+}
+
+/// Compute survey stats & response rows honoring canonical merged PIDs and GDPR tombstones.
+pub fn compute_stats_and_responses(
+    store: bloodgauge.columnar.ProjectStore,
+    survey: SurveyDef,
+    max_rows: u64,
+) -> (SurveyStats, Vec<SurveyResponseRow>) needs { std.sys.Fs } {
+    let sip = store.sip_key
+    let has_tombs = !store.people.tombstoned.is_empty()
+    let has_merges = store.people.has_merges
+    let shown = 0u64
+    let dismissed = 0u64
+    let responses = 0u64
+    let rows = Vec.new<SurveyResponseRow>()
+    let shown_name = "survey shown"
+    let dism_name = "survey dismissed"
+    let sent_name = "survey sent"
+
+    for p in store.parts {
+        let evs = bloodgauge.columnar.read_part_all_mem_rows(p.path) catch { _ => continue }
+        for e in evs {
+            if e.event_name != shown_name && e.event_name != dism_name && e.event_name != sent_name
+                && e.event_name != "$$survey_shown" && e.event_name != "$$survey_dismissed" && e.event_name != "$$survey_sent" {
+                continue
+            }
+            let pid = if has_merges { store.people.canonical_readonly(e.person_id) } else { e.person_id }
+            if has_tombs && store.people.is_tombstoned(pid) { continue }
+            let sid = get_prop(e.props_json, "$$survey_id", sip)
+            if sid != survey.id { continue }
+            if e.event_name == shown_name || e.event_name == "$$survey_shown" { shown += 1u64 }
+            else if e.event_name == dism_name || e.event_name == "$$survey_dismissed" { dismissed += 1u64 }
+            else {
+                responses += 1u64
+                if rows.len() < max_rows {
+                    let resp = get_prop(e.props_json, "$$survey_response", sip)
+                    rows.push(SurveyResponseRow { ts_ms: e.ts_ms, person_id: pid, distinct_id: e.distinct_id.clone(), response: resp })
+                }
+            }
+        }
+    }
+    for e in store.mem_rows {
+        if e.event_name != shown_name && e.event_name != dism_name && e.event_name != sent_name
+            && e.event_name != "$$survey_shown" && e.event_name != "$$survey_dismissed" && e.event_name != "$$survey_sent" {
+            continue
+        }
+        let pid = if has_merges { store.people.canonical_readonly(e.person_id) } else { e.person_id }
+        if has_tombs && store.people.is_tombstoned(pid) { continue }
+        let sid = get_prop(e.props_json, "$$survey_id", sip)
+        if sid != survey.id { continue }
+        if e.event_name == shown_name || e.event_name == "$$survey_shown" { shown += 1u64 }
+        else if e.event_name == dism_name || e.event_name == "$$survey_dismissed" { dismissed += 1u64 }
+        else {
+            responses += 1u64
+            if rows.len() < max_rows {
+                let resp = get_prop(e.props_json, "$$survey_response", sip)
+                rows.push(SurveyResponseRow { ts_ms: e.ts_ms, person_id: pid, distinct_id: e.distinct_id.clone(), response: resp })
+            }
+        }
+    }
+    let rate = if shown > 0u64 { responses.to_f64() / shown.to_f64() } else { 0.0 }
+    let limit_reached = survey.responses_limit > 0u64 && responses >= survey.responses_limit
+    (SurveyStats {
+        survey_id: survey.id.clone(),
+        shown: shown,
+        dismissed: dismissed,
+        responses: responses,
+        response_rate: rate,
+        limit_reached: limit_reached,
+    }, rows)
+}
+
+/// Check if a canonical person already dismissed or responded to `survey_id` across any device.
+pub fn person_dismissed_or_sent(store: bloodgauge.columnar.ProjectStore, survey_id: str, canonical_pid: u64) -> bool needs { std.sys.Fs } {
+    if canonical_pid == 0u64 { return false }
+    let sip = store.sip_key
+    let has_merges = store.people.has_merges
+    for p in store.parts {
+        let evs = bloodgauge.columnar.read_part_all_mem_rows(p.path) catch { _ => continue }
+        for e in evs {
+            if e.event_name != "survey dismissed" && e.event_name != "survey sent"
+                && e.event_name != "$$survey_dismissed" && e.event_name != "$$survey_sent" {
+                continue
+            }
+            let pid = if has_merges { store.people.canonical_readonly(e.person_id) } else { e.person_id }
+            if pid != canonical_pid { continue }
+            if get_prop(e.props_json, "$$survey_id", sip) == survey_id { return true }
+        }
+    }
+    for e in store.mem_rows {
+        if e.event_name != "survey dismissed" && e.event_name != "survey sent"
+            && e.event_name != "$$survey_dismissed" && e.event_name != "$$survey_sent" {
+            continue
+        }
+        let pid = if has_merges { store.people.canonical_readonly(e.person_id) } else { e.person_id }
+        if pid != canonical_pid { continue }
+        if get_prop(e.props_json, "$$survey_id", sip) == survey_id { return true }
+    }
+    false
+}
+
+/// Determine eligible surveys for a user/context (honoring rollout %, URL, props, responses_limit, cross-device dismissal).
+pub fn eligible_surveys(
+    store: bloodgauge.columnar.ProjectStore,
+    distinct_id: str,
+    canonical_pid: u64,
+    current_url: str,
+    person_props: std.SecureMap<str, str>,
+) -> Vec<SurveyDef> needs { std.sys.Fs } {
+    let all = load_surveys(store)
+    let out = Vec.new<SurveyDef>()
+    for s in all {
+        if !s.active { continue }
+        if s.rollout_percentage < 100u64 {
+            let h = bloodgauge.flags.posthog_hash("survey_${s.id}", distinct_id, "")
+            if h >= (s.rollout_percentage.to_f64() / 100.0) { continue }
+        }
+        if !s.url_match.is_empty() && !current_url.contains(s.url_match) { continue }
+        if !s.prop_key.is_empty() {
+            match person_props.get_cloned_str(s.prop_key) {
+                .Some(v) => {
+                    if !s.prop_val.is_empty() && v != s.prop_val { continue }
+                },
+                .None => continue,
+            }
+        }
+        if s.responses_limit > 0u64 {
+            let (st, _rows) = compute_stats_and_responses(store, s, 0u64)
+            if st.limit_reached { continue }
+        }
+        if canonical_pid > 0u64 && person_dismissed_or_sent(store, s.id, canonical_pid) { continue }
+        out.push(s.clone())
+    }
+    out
+}

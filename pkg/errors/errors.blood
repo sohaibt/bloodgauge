@@ -1,0 +1,149 @@
+namespace bloodgauge.errors
+
+@derive(Eq)
+pub enum IssueError {
+    BadInput { msg: str }
+    Io { msg: str }
+    NotFound { msg: str }
+}
+
+@derive(std.Json)
+pub struct ErrorIssue {
+    pub fingerprint: str
+    pub exc_type: str
+    pub message: str
+    pub status: str
+    pub assignee: str
+    pub occurrences: u64
+    pub first_seen_ms: i64
+    pub last_seen_ms: i64
+    pub last_person_id: u64
+    pub resolved_file: str
+    pub resolved_line: u64
+    pub resolved_col: u64
+    pub resolved_function: str
+    pub resolved_context: str
+}
+
+/// Deterministic FNV-1a 64-bit fingerprint for grouping exceptions by type + normalized message + chunk.
+pub fn compute_fingerprint(exc_type: str, message: str, chunk_id: str) -> str {
+    let input = "${exc_type.trim()}|${message.trim()}|${chunk_id.trim()}"
+    let raw = std.bytes.of_str(input)
+    let h = 14695981039346656037u64
+    for i in 0..raw.len() {
+        h = h ^ raw[i].to_u64()
+        h = h.wrapping_mul(1099511628211u64)
+    }
+    "err_${h}"
+}
+
+pub fn load_issues(store_root: str) -> Vec<ErrorIssue> needs { std.sys.Fs } {
+    let path = std.path.join(store_root, "error_issues.json")
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { return [] }
+    let txt = std.sys.Fs.read_text(path) catch { _ => return [] }
+    std.json.decode<Vec<ErrorIssue>>(txt) catch { _ => [] }
+}
+
+pub fn save_issues(store_root: str, issues: Vec<ErrorIssue>) needs { std.sys.Fs } fails { IssueError } {
+    let path = std.path.join(store_root, "error_issues.json")
+    let tmp = "${path}.tmp"
+    let data = std.json.encode(issues)
+    let _ = std.sys.Fs.write(tmp, std.bytes.of_str(data)) catch {
+        e => fail IssueError.Io { msg: "${e}" }
+    }
+    let _ = std.sys.Fs.rename(tmp, path) catch {
+        e => fail IssueError.Io { msg: "${e}" }
+    }
+}
+
+/// Record an exception event, grouping by deterministic fingerprint and resolving minified frame if sourcemap exists.
+pub fn capture_exception(
+    store_root: str,
+    ts_ms: i64,
+    person_id: u64,
+    exc_type: str,
+    message: str,
+    chunk_id: str,
+    line_1: u64,
+    col_1: u64,
+) -> str needs { std.sys.Fs } {
+    let fp = compute_fingerprint(exc_type, message, chunk_id)
+    let r_file = ""
+    let r_line = 0u64
+    let r_col = 0u64
+    let r_fn = ""
+    let r_ctx = ""
+    if !chunk_id.is_empty() && line_1 > 0u64 {
+        if bloodgauge.sourcemap.resolve_position(store_root, chunk_id, line_1, col_1) is .Some(rf) {
+            r_file = rf.file
+            r_line = rf.line
+            r_col = rf.column
+            r_fn = rf.function_name
+            r_ctx = rf.context_line
+        }
+    }
+    let issues = load_issues(store_root)
+    let found = false
+    for i in 0..issues.len() {
+        if issues[i].fingerprint == fp {
+            let it = issues[i].clone()
+            it.occurrences += 1u64
+            if ts_ms > it.last_seen_ms { it.last_seen_ms = ts_ms }
+            it.last_person_id = person_id
+            if it.resolved_file.is_empty() && !r_file.is_empty() {
+                it.resolved_file = r_file.clone()
+                it.resolved_line = r_line
+                it.resolved_col = r_col
+                it.resolved_function = r_fn.clone()
+                it.resolved_context = r_ctx.clone()
+            }
+            issues[i] = it
+            found = true
+            break
+        }
+    }
+    if !found {
+        issues.push(ErrorIssue {
+            fingerprint: fp.clone(),
+            exc_type: exc_type.clone(),
+            message: message.clone(),
+            status: "active",
+            assignee: "",
+            occurrences: 1u64,
+            first_seen_ms: ts_ms,
+            last_seen_ms: ts_ms,
+            last_person_id: person_id,
+            resolved_file: r_file,
+            resolved_line: r_line,
+            resolved_col: r_col,
+            resolved_function: r_fn,
+            resolved_context: r_ctx,
+        })
+    }
+    let _ = save_issues(store_root, issues) catch { _ => () }
+    fp
+}
+
+pub fn update_issue_status(
+    store_root: str,
+    fingerprint: str,
+    status: str,
+    assignee: str,
+) -> ErrorIssue needs { std.sys.Fs } fails { IssueError } {
+    let st = status.lower().trim()
+    if !st.is_empty() && st != "active" && st != "resolved" && st != "ignored" {
+        fail IssueError.BadInput { msg: "status must be active, resolved, or ignored" }
+    }
+    let issues = load_issues(store_root)
+    for i in 0..issues.len() {
+        if issues[i].fingerprint == fingerprint {
+            let it = issues[i].clone()
+            if !st.is_empty() { it.status = st }
+            if !assignee.is_empty() { it.assignee = assignee.clone() }
+            issues[i] = it.clone()
+            let _ = try save_issues(store_root, issues)
+            return it
+        }
+    }
+    fail IssueError.NotFound { msg: "issue not found" }
+}

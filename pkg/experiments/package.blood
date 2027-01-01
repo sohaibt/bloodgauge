@@ -1,0 +1,11 @@
+Package {
+    name: "bloodgauge.experiments"
+    version: "0.2.0"
+    caps: [.Fs, .Clock, .Random, .Env, .Stdio]
+    test_caps: [.Fs, .Clock, .Random, .Env, .Stdio]
+    deps: [
+        Dep { name: "bloodgauge.columnar", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+        Dep { name: "bloodgauge.flags", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+        Dep { name: "bitmap", source: .Blood }
+    ]
+}

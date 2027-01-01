@@ -1,0 +1,19 @@
+namespace bloodgauge.sourcemap
+
+test "sourcemap: VLQ decode mappings and resolve" {
+    // "AAAA" -> (0,0,0,0)
+    let segs = decode_mappings("AAAA;AACA")
+    assert(segs.len() == 2u64)
+    assert(segs[0].gen_line == 0u64 && segs[0].orig_line == 0u64)
+    assert(segs[1].gen_line == 1u64 && segs[1].orig_line == 1u64)
+    let td = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.r#test.TempDir.with_prefix("bg-sm-test-")? }
+    defer { let _ = try { provide { std.sys.SystemFs } { td.close()? } } }
+    provide { std.sys.SystemFs } {
+        let dir = td.path().clone()
+        let sm = "{\"version\":3,\"sources\":[\"app.ts\"],\"names\":[\"boom\"],\"mappings\":\"AAAAA\",\"sourcesContent\":[\"function boom() { throw new Error('x') }\"]}"
+        let n = store_sourcemap(dir, "bundle1", sm) catch { _ => 0u64 }
+        assert(n == 1u64)
+        let rf = resolve_position(dir, "bundle1", 1u64, 1u64)
+        assert(rf is .Some(f) && f.file == "app.ts" && f.line == 1u64 && f.function_name == "boom")
+    }
+}

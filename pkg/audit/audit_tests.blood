@@ -1,0 +1,15 @@
+namespace bloodgauge.audit
+
+test "audit: append and list newest-first" {
+    let td = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.r#test.TempDir.with_prefix("bg-audit-test-")? }
+    defer { let _ = try { provide { std.sys.SystemFs } { td.close()? } } }
+    provide { std.sys.SystemFs } {
+        let dir = td.path().clone()
+        record(dir, "p1", "key1", "create", "flag", "f1", "created f1", 1000i64)
+        record(dir, "p1", "key2", "update", "flag", "f1", "updated f1", 2000i64)
+        let items = list_entries(dir, "p1", 10u64)
+        assert(items.len() == 2u64)
+        assert(items[0].action == "update")
+        assert(items[1].action == "create")
+    }
+}

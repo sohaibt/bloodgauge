@@ -137,6 +137,13 @@ priv fn update_part_gauge(mut h: GaugeHandler) {
     h.g_parts_total.set(total_parts)
 }
 
+priv fn audit_actor(tok: str) -> str {
+    let t = tok.trim()
+    if t.is_empty() { return "anonymous" }
+    let h = bloodgauge.auth.hash_token(t)
+    if h.len() > 12u64 { "actor_${h[0..12]}" } else { "actor_${h}" }
+}
+
 priv fn handle_ingest(
     mut h: GaugeHandler,
     req: http.WireRequest,
@@ -204,6 +211,9 @@ priv fn handle_ingest(
         _ => return err_json(500u16, "storage open error", true),
     }
     let res_opt = try store.ingest_batch(raw_events.view_of(), tnow, false)
+    if res_opt is .Ok(_) {
+        index_m3_events(store, raw_events.view_of(), h.sip_key)
+    }
     put_store(mut h, proj.id, move store)
     let res = match res_opt {
         .Ok(r) => r,
@@ -238,7 +248,13 @@ priv fn handle_flags_eval(mut h: GaugeHandler, req: http.WireRequest, body_bytes
     let ce = http.header_str_opt(req, rx, "content-encoding") ?? ""
     let ct = http.header_str_opt(req, rx, "content-type") ?? ""
     let distinct_id = ""
+    let device_id = ""
     let props_json = "{}"
+    let group_key = ""
+    let group_props_json = "{}"
+    let runtime = ""
+    let contexts: Vec<str> = []
+    let current_url = ""
     let api_key = ""
     if body_bytes.len > 0u64 {
         let json_text = bloodgauge.core.unwrap_posthog_body(body_bytes, ce, ct, query, h.cfg.max_body_bytes) catch {
@@ -248,6 +264,9 @@ priv fn handle_flags_eval(mut h: GaugeHandler, req: http.WireRequest, body_bytes
             _ => return err_json(400u16, "invalid flags JSON", true)
         }
         distinct_id = bloodgauge.core.raw_map_str(m, "distinct_id")
+        device_id = bloodgauge.core.raw_map_str(m, "device_id")
+        runtime = bloodgauge.core.raw_map_str(m, "evaluation_runtime")
+        current_url = bloodgauge.core.raw_map_str(m, "current_url")
         api_key = bloodgauge.core.raw_map_str(m, "api_key")
         if api_key.is_empty() {
             api_key = bloodgauge.core.raw_map_str(m, "token")
@@ -255,6 +274,13 @@ priv fn handle_flags_eval(mut h: GaugeHandler, req: http.WireRequest, body_bytes
         props_json = bloodgauge.core.raw_map_obj(m, "person_properties")
         if props_json == "{}" {
             props_json = bloodgauge.core.raw_map_obj(m, "properties")
+        }
+        group_key = bloodgauge.core.raw_map_str(m, "group_key")
+        group_props_json = bloodgauge.core.raw_map_obj(m, "group_properties")
+        if m.get_cloned("evaluation_contexts") is .Some(cj) {
+            if (try std.json.decode<Vec<str>>(cj)) is .Ok(cv) {
+                contexts = cv
+            }
         }
     }
     if api_key.is_empty() {
@@ -270,17 +296,22 @@ priv fn handle_flags_eval(mut h: GaugeHandler, req: http.WireRequest, body_bytes
         .Some(p) => p,
         .None => return err_json(401u16, "invalid or missing api_key", true),
     }
+    let tnow = now_ms()
+    let st = get_or_open_store(mut h, proj.id, tnow) catch {
+        _ => return err_json(500u16, "storage open error", true),
+    }
     if !distinct_id.is_empty() && (props_json.trim().is_empty() || props_json.trim() == "{}") {
-        if h.stores.remove(proj.id) is .Some(st) {
-            let stored = st.get_person_props(distinct_id)
-            put_store(mut h, proj.id, move st)
-            if !stored.is_empty() && stored != "{}" {
-                props_json = stored
-            }
+        let stored = st.get_person_props(distinct_id)
+        if !stored.is_empty() && stored != "{}" {
+            props_json = stored
         }
     }
-    let ctx = bloodgauge.core.FlagEvalContext { distinct_id: distinct_id, props_json: props_json }
-    let resp_json = h.flags.eval_cached_json(ctx)
+    let resp_json = eval_flags_v2_json(
+        h.cfg.data_dir, st, proj.id, distinct_id, device_id,
+        props_json, group_key, group_props_json, runtime, contexts,
+        current_url, tnow, h.sip_key,
+    )
+    put_store(mut h, proj.id, move st)
     json_resp(200u16, resp_json, true)
 }
 
@@ -369,7 +400,7 @@ priv fn dispatch(mut h: GaugeHandler, req: http.WireRequest, body_bytes: [u8], r
     }
 
     // Public PostHog SDK ingestion endpoints (CORS allowed, GCRA rate-limited)
-    if method == http.Method.Post && (path == "/capture/" || path == "/capture" || path == "/e/" || path == "/e" || path == "/batch/" || path == "/batch" || path == "/i/v0/e/" || path == "/i/v0/e" || path == "/i/v1/analytics/events" || path == "/i/v1/analytics/events/" || path == "/identify" || path == "/identify/") {
+    if method == http.Method.Post && (path == "/capture/" || path == "/capture" || path == "/e/" || path == "/e" || path == "/batch/" || path == "/batch" || path == "/s/" || path == "/s" || path == "/i/v0/e/" || path == "/i/v0/e" || path == "/i/v1/analytics/events" || path == "/i/v1/analytics/events/" || path == "/identify" || path == "/identify/") {
         if !h.limiter.allow(std.sys.Clock.now()) {
             h.c_rate_limited.inc()
             return err_json(429u16, "rate limit exceeded", true)
@@ -384,6 +415,19 @@ priv fn dispatch(mut h: GaugeHandler, req: http.WireRequest, body_bytes: [u8], r
             return err_json(429u16, "rate limit exceeded", true)
         }
         return handle_flags_eval(mut h, req, body_bytes, rx, query)
+    }
+
+    if method == http.Method.Get && (path == "/api/surveys/" || path == "/api/surveys") {
+        let token = query_param(query, "token") ?? ""
+        let proj = match h.auth.resolve_project_by_token(token) {
+            .Some(p) => p,
+            .None => return err_json(401u16, "invalid or missing token", true),
+        }
+        let tnow = now_ms()
+        let st = get_or_open_store(mut h, proj.id, tnow) catch { _ => return err_json(500u16, "storage error", true) }
+        let items = bloodgauge.surveys.load_surveys(st)
+        put_store(mut h, proj.id, move st)
+        return json_resp(200u16, "{\"surveys\":${std.json.encode(items)}}", true)
     }
 
     // Admin login endpoint
@@ -416,6 +460,12 @@ priv fn dispatch(mut h: GaugeHandler, req: http.WireRequest, body_bytes: [u8], r
         let tok = extract_auth_token(req, rx)
         let req_scope = if sub.starts_with("/query") {
             "query:read"
+        } else if sub.starts_with("/feature_flags") || sub.starts_with("/remote_config") {
+            if method == http.Method.Get { "flags:read" } else { "flags:write" }
+        } else if sub.starts_with("/experiments") {
+            if method == http.Method.Get { "query:read" } else { "experiments:write" }
+        } else if sub.starts_with("/surveys") {
+            if method == http.Method.Get { "events:read" } else { "admin:*" }
         } else if method == http.Method.Get {
             "events:read"
         } else if method == http.Method.Delete && sub.starts_with("/persons/") {
@@ -428,6 +478,11 @@ priv fn dispatch(mut h: GaugeHandler, req: http.WireRequest, body_bytes: [u8], r
         }
         let tnow = now_ms()
         let st = get_or_open_store(mut h, proj_id, tnow) catch { _ => return err_json(500u16, "storage error", false) }
+
+        if dispatch_project_m3(h.cfg.data_dir, st, proj_id, sub, method, body_bytes, query, audit_actor(tok), tnow, h.sip_key) is .Some(m3_resp) {
+            put_store(mut h, proj_id, move st)
+            return m3_resp
+        }
 
         if method == http.Method.Post && (sub == "/query" || sub == "/query/") {
             let txt = std.text.from_utf8_slice(body_bytes) catch { _ => { put_store(mut h, proj_id, move st); return err_json(400u16, "invalid UTF-8", false) } }
@@ -519,18 +574,23 @@ priv fn dispatch(mut h: GaugeHandler, req: http.WireRequest, body_bytes: [u8], r
             let canon_res = try st.tombstone_person(pid, tnow)
             let do_compact = (query_param(query, "compact") ?? "false").lower() == "true"
             let comp_scrubbed = 0u64
+            let replays_scrubbed = 0u64
             if do_compact {
                 if (try st.compact_tombstones(tnow)) is .Ok(cr) {
                     comp_scrubbed = cr.rows_scrubbed + cr.mem_rows_scrubbed
                 }
+                replays_scrubbed = bloodgauge.replays.scrub_tombstones(st)
             }
             put_store(mut h, proj_id, move st)
             let canon = match canon_res { .Ok(c) => c, .Err(_) => return err_json(500u16, "tombstone error", false) }
-            return json_resp(200u16, "{\"tombstoned\":true,\"person_id\":${canon},\"compacted\":${if do_compact { "true" } else { "false" }},\"rows_scrubbed\":${comp_scrubbed}}", false)
+            bloodgauge.audit.record(h.cfg.data_dir, proj_id, audit_actor(tok), "gdpr_delete", "person", "${canon}", "compacted=${do_compact} rows=${comp_scrubbed} replays=${replays_scrubbed}", tnow)
+            return json_resp(200u16, "{\"tombstoned\":true,\"person_id\":${canon},\"compacted\":${if do_compact { "true" } else { "false" }},\"rows_scrubbed\":${comp_scrubbed},\"replays_scrubbed\":${replays_scrubbed}}", false)
         }
         if method == http.Method.Post && (sub == "/compact" || sub == "/compact/") {
             let res = try st.compact_tombstones(tnow)
+            let _ = bloodgauge.replays.scrub_tombstones(st)
             put_store(mut h, proj_id, move st)
+            bloodgauge.audit.record(h.cfg.data_dir, proj_id, audit_actor(tok), "compact", "project", proj_id, "physical GDPR compaction", tnow)
             return match res {
                 .Ok(cr) => json_resp(200u16, std.json.encode(cr), false),
                 .Err(_) => err_json(500u16, "compaction error", false),
@@ -755,12 +815,40 @@ priv fn dispatch(mut h: GaugeHandler, req: http.WireRequest, body_bytes: [u8], r
             }
             h.flags.put_cached(f.clone())
             let _ = try h.flags.save_file(h.cfg.data_dir)
+            let p_filters = std.json.decode<Vec<bloodgauge.flags.PropertyFilter>>(f.filters_json) catch { _ => [] }
+            let pf = bloodgauge.flags.FlagDef {
+                key: f.flag_key.clone(),
+                active: f.enabled,
+                rollout_percentage: f.rollout_pct,
+                filters: p_filters,
+                variants: [],
+                payload_json: if f.payload_json == "null" { .None } else { .Some(f.payload_json.clone()) },
+                cohort_id: .None,
+                group_type: .None,
+                depends_on: [],
+                ensure_experience_continuity: .None,
+                evaluation_runtime: .None,
+                evaluation_contexts: [],
+                bucketing_identifier: .None,
+                updated_at_ms: tnow,
+            }
+            let pflags = bloodgauge.flags.load_project_flags(h.cfg.data_dir, "default")
+            let rep = false
+            for i in 0..pflags.len() {
+                if pflags[i].key == pf.key { pflags[i] = pf.clone(); rep = true; break }
+            }
+            if !rep { pflags.push(pf) }
+            let _ = try bloodgauge.flags.save_project_flags(h.cfg.data_dir, "default", pflags.view_of())
             return json_resp(200u16, std.json.encode(f), false)
         }
         if method == http.Method.Delete && path.starts_with("/api/v1/flags/") {
             let key = bloodgauge.core.url_decode(path[14..path.len()].clone())
             h.flags.invalidate(key)
             let _ = try h.flags.save_file(h.cfg.data_dir)
+            let pflags = bloodgauge.flags.load_project_flags(h.cfg.data_dir, "default")
+            let next = Vec.new<bloodgauge.flags.FlagDef>()
+            for pf in pflags { if pf.key != key { next.push(pf.clone()) } }
+            let _ = try bloodgauge.flags.save_project_flags(h.cfg.data_dir, "default", next.view_of())
             return json_resp(200u16, "{\"deleted\":true}", false)
         }
     }

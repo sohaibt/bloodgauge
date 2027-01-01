@@ -1,0 +1,459 @@
+namespace bloodgauge.flags
+
+@derive(Eq)
+pub enum FlagError {
+    BadInput { msg: str }
+    Io { msg: str }
+    NotFound { msg: str }
+}
+
+/// Property filter matching PostHog local evaluation semantics.
+@derive(std.Json)
+pub struct PropertyFilter {
+    pub key: str
+    pub op: str
+    pub value: str
+}
+
+/// Multivariate variant definition.
+@derive(std.Json)
+pub struct FlagVariant {
+    pub key: str
+    pub rollout_percentage: u64
+    pub payload_json: Option<str> = .None
+}
+
+/// Full PostHog-compatible feature flag definition.
+@derive(std.Json)
+pub struct FlagDef {
+    pub key: str
+    pub active: bool
+    pub rollout_percentage: u64
+    pub filters: Vec<PropertyFilter>
+    pub variants: Vec<FlagVariant>
+    pub payload_json: Option<str> = .None
+    pub cohort_id: Option<str> = .None
+    pub group_type: Option<str> = .None
+    pub depends_on: Vec<str>
+    pub ensure_experience_continuity: Option<bool> = .None
+    pub evaluation_runtime: Option<str> = .None
+    pub evaluation_contexts: Vec<str>
+    pub bucketing_identifier: Option<str> = .None
+    pub updated_at_ms: i64
+}
+
+/// Flag evaluation request context.
+pub struct EvalCtx {
+    pub distinct_id: str
+    pub device_id: str
+    pub person_props: std.SecureMap<str, str>
+    pub group_key: str
+    pub group_props: std.SecureMap<str, str>
+    pub runtime: str
+    pub contexts: Vec<str>
+    pub cohort_bitmaps: std.SecureMap<str, bitmap.Roaring>
+    pub person_id: u64
+}
+
+/// Outcome of evaluating a single flag.
+pub enum FlagValue {
+    Bool { on: bool }
+    Variant { key: str }
+}
+
+pub fn FlagValue.is_truthy(v: FlagValue) -> bool {
+    match v {
+        FlagValue.Bool { on } => on,
+        FlagValue.Variant { key } => !key.is_empty(),
+    }
+}
+
+pub fn FlagValue.to_json(v: FlagValue) -> str {
+    match v {
+        FlagValue.Bool { on } => if on { "true" } else { "false" },
+        FlagValue.Variant { key } => {
+            let b = std.bytes.Bytes.new()
+            std.json.push_str_with(mut b, key, std.json.PutStrOptions {})
+            b.to_str() catch { _ => "\"\"" }
+        },
+    }
+}
+
+/// Validate flag key characters ([A-Za-z0-9._-], 1..=128).
+pub fn is_valid_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 128u64 { return false }
+    let raw = std.bytes.of_str(key)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Allowed property filter operators.
+pub fn is_valid_op(op: str) -> bool {
+    match op.lower() {
+        "exact" | "equals" | "eq" | "=" | "is_not" | "icontains" | "contains" | "not_icontains"
+        | "regex" | "not_regex" | "gt" | "gte" | "lt" | "lte"
+        | "is_set" | "is_not_set" | "is_date_before" | "is_date_after"
+        | "semver_eq" | "semver_gt" | "semver_gte" | "semver_lt" | "semver_lte" | "in" => true,
+        _ => false,
+    }
+}
+
+/// Parse a flag definition strictly, rejecting ANY unknown top-level JSON field with HTTP 400.
+pub fn parse_and_validate_flag(raw_json: str, now_ms: i64, sip_key: std.crypto.SipKey) -> FlagDef fails { FlagError } {
+    let m = bloodgauge.columnar.parse_top_level_props(raw_json, sip_key)
+    let allowed: Vec<str> = [
+        "key", "flag_key", "active", "enabled", "rollout_percentage", "rollout_pct",
+        "filters", "variants", "payload_json", "cohort_id", "group_type", "depends_on",
+        "ensure_experience_continuity", "evaluation_runtime", "evaluation_contexts",
+        "bucketing_identifier", "updated_at_ms",
+    ]
+    let bad_field = ""
+    let _ = m.for_each { k, _v =>
+        if !allowed.contains(k) {
+            bad_field = k.clone()
+        }
+    }
+    if !bad_field.is_empty() {
+        fail FlagError.BadInput { msg: "unknown flag field: ${bad_field}" }
+    }
+    let key = match m.get_cloned_str("key") {
+        .Some(v) => bloodgauge.columnar.unquote_prop_value(v),
+        .None => match m.get_cloned_str("flag_key") {
+            .Some(v2) => bloodgauge.columnar.unquote_prop_value(v2),
+            .None => "",
+        },
+    }
+    if !is_valid_key(key) {
+        fail FlagError.BadInput { msg: "invalid flag key" }
+    }
+    let active = match m.get_cloned_str("active") {
+        .Some(v) => bloodgauge.columnar.unquote_prop_value(v).lower() == "true",
+        .None => match m.get_cloned_str("enabled") {
+            .Some(v2) => bloodgauge.columnar.unquote_prop_value(v2).lower() == "true",
+            .None => true,
+        },
+    }
+    let pct_raw = match m.get_cloned_str("rollout_percentage") {
+        .Some(v) => bloodgauge.columnar.unquote_prop_value(v),
+        .None => match m.get_cloned_str("rollout_pct") {
+            .Some(v2) => bloodgauge.columnar.unquote_prop_value(v2),
+            .None => "100",
+        },
+    }
+    let rollout_pct = std.num.parse_u64(pct_raw) catch {
+        _ => fail FlagError.BadInput { msg: "invalid rollout_percentage" }
+    }
+    if rollout_pct > 100u64 {
+        fail FlagError.BadInput { msg: "rollout_percentage must be 0..100" }
+    }
+    let filters = match m.get_cloned_str("filters") {
+        .Some(fj) => std.json.decode<Vec<PropertyFilter>>(fj) catch { _ => fail FlagError.BadInput { msg: "invalid filters array" } },
+        .None => [],
+    }
+    for f in filters {
+        if f.key.trim().is_empty() || !is_valid_op(f.op) {
+            fail FlagError.BadInput { msg: "invalid property filter key or operator: ${f.op}" }
+        }
+    }
+    let variants = match m.get_cloned_str("variants") {
+        .Some(vj) => std.json.decode<Vec<FlagVariant>>(vj) catch { _ => fail FlagError.BadInput { msg: "invalid variants array" } },
+        .None => [],
+    }
+    let v_sum = 0u64
+    for v in variants {
+        if v.key.trim().is_empty() || v.rollout_percentage > 100u64 {
+            fail FlagError.BadInput { msg: "invalid variant key or rollout_percentage" }
+        }
+        v_sum += v.rollout_percentage
+    }
+    if !variants.is_empty() && v_sum > 100u64 {
+        fail FlagError.BadInput { msg: "variant rollout_percentage sum exceeds 100" }
+    }
+    let depends_on = match m.get_cloned_str("depends_on") {
+        .Some(dj) => std.json.decode<Vec<str>>(dj) catch { _ => fail FlagError.BadInput { msg: "invalid depends_on array" } },
+        .None => [],
+    }
+    let eval_ctx = match m.get_cloned_str("evaluation_contexts") {
+        .Some(cj) => std.json.decode<Vec<str>>(cj) catch { _ => fail FlagError.BadInput { msg: "invalid evaluation_contexts array" } },
+        .None => [],
+    }
+    let payload_opt: Option<str> = match m.get_cloned_str("payload_json") {
+        .Some(pj) => if pj == "null" { .None } else { .Some(bloodgauge.columnar.unquote_prop_value(pj)) },
+        .None => .None,
+    }
+    let cohort_opt: Option<str> = match m.get_cloned_str("cohort_id") {
+        .Some(c) => if c == "null" { .None } else { .Some(bloodgauge.columnar.unquote_prop_value(c)) },
+        .None => .None,
+    }
+    let group_opt: Option<str> = match m.get_cloned_str("group_type") {
+        .Some(g) => if g == "null" { .None } else { .Some(bloodgauge.columnar.unquote_prop_value(g)) },
+        .None => .None,
+    }
+    let cont_opt: Option<bool> = match m.get_cloned_str("ensure_experience_continuity") {
+        .Some(ec) => .Some(bloodgauge.columnar.unquote_prop_value(ec).lower() == "true"),
+        .None => .None,
+    }
+    let rt_opt: Option<str> = match m.get_cloned_str("evaluation_runtime") {
+        .Some(r) => if r == "null" { .None } else { .Some(bloodgauge.columnar.unquote_prop_value(r)) },
+        .None => .None,
+    }
+    let b_id_opt: Option<str> = match m.get_cloned_str("bucketing_identifier") {
+        .Some(bi) => {
+            let s = bloodgauge.columnar.unquote_prop_value(bi)
+            if s != "person" && s != "device_id" && s != "distinct_id" {
+                fail FlagError.BadInput { msg: "bucketing_identifier must be person, distinct_id, or device_id" }
+            }
+            .Some(s)
+        },
+        .None => .None,
+    }
+    FlagDef {
+        key: key,
+        active: active,
+        rollout_percentage: rollout_pct,
+        filters: filters,
+        variants: variants,
+        payload_json: payload_opt,
+        cohort_id: cohort_opt,
+        group_type: group_opt,
+        depends_on: depends_on,
+        ensure_experience_continuity: cont_opt,
+        evaluation_runtime: rt_opt,
+        evaluation_contexts: eval_ctx,
+        bucketing_identifier: b_id_opt,
+        updated_at_ms: now_ms,
+    }
+}
+
+/// Compare two simple semver strings (major.minor.patch).
+priv fn parse_semver(s: str) -> (i64, i64, i64) {
+    let parts = s.trim().split(".")
+    let maj = if parts.len() > 0u64 { std.num.parse_i64(parts[0]) catch { _ => 0i64 } } else { 0i64 }
+    let min = if parts.len() > 1u64 { std.num.parse_i64(parts[1]) catch { _ => 0i64 } } else { 0i64 }
+    let pat = if parts.len() > 2u64 { std.num.parse_i64(parts[2]) catch { _ => 0i64 } } else { 0i64 }
+    (maj, min, pat)
+}
+
+priv fn cmp_semver(a: str, b: str) -> i64 {
+    let (ma1, mi1, p1) = parse_semver(a)
+    let (ma2, mi2, p2) = parse_semver(b)
+    if ma1 != ma2 { return if ma1 < ma2 { -1i64 } else { 1i64 } }
+    if mi1 != mi2 { return if mi1 < mi2 { -1i64 } else { 1i64 } }
+    if p1 != p2 { return if p1 < p2 { -1i64 } else { 1i64 } }
+    0i64
+}
+
+/// Match a single property filter against a SipHash property map.
+pub fn match_filter(f: PropertyFilter, props: std.SecureMap<str, str>) -> bool {
+    let op = f.op.lower()
+    let raw_opt = props.get_cloned_str(f.key)
+    if op == "is_set" {
+        return raw_opt.is_some()
+    }
+    if op == "is_not_set" {
+        return raw_opt.is_none()
+    }
+    let actual_raw = match raw_opt { .Some(v) => v, .None => return op == "is_not" || op == "not_icontains" || op == "not_regex" }
+    let actual = bloodgauge.columnar.unquote_prop_value(actual_raw)
+    let target = f.value
+    match op {
+        "exact" | "equals" | "eq" | "=" => actual == target,
+        "is_not" => actual != target,
+        "icontains" | "contains" => actual.lower().contains(target.lower()),
+        "not_icontains" => !actual.lower().contains(target.lower()),
+        "regex" => actual.contains(target),
+        "not_regex" => !actual.contains(target),
+        "in" => {
+            let parts = target.split(",")
+            for p in parts {
+                if actual == p.trim() { return true }
+            }
+            false
+        },
+        "gt" => {
+            let a = std.num.parse_f64(actual) catch { _ => return false }
+            let b = std.num.parse_f64(target) catch { _ => return false }
+            a > b
+        },
+        "gte" => {
+            let a = std.num.parse_f64(actual) catch { _ => return false }
+            let b = std.num.parse_f64(target) catch { _ => return false }
+            a >= b
+        },
+        "lt" => {
+            let a = std.num.parse_f64(actual) catch { _ => return false }
+            let b = std.num.parse_f64(target) catch { _ => return false }
+            a < b
+        },
+        "lte" => {
+            let a = std.num.parse_f64(actual) catch { _ => return false }
+            let b = std.num.parse_f64(target) catch { _ => return false }
+            a <= b
+        },
+        "is_date_before" => actual < target,
+        "is_date_after" => actual > target,
+        "semver_eq" => cmp_semver(actual, target) == 0i64,
+        "semver_gt" => cmp_semver(actual, target) > 0i64,
+        "semver_gte" => cmp_semver(actual, target) >= 0i64,
+        "semver_lt" => cmp_semver(actual, target) < 0i64,
+        "semver_lte" => cmp_semver(actual, target) <= 0i64,
+        _ => false,
+    }
+}
+
+/// Evaluate a single flag with cycle-safe dependency resolution, SHA-1 rollout, and multivariate variants.
+pub fn eval_flag_by_key(
+    all_flags: [FlagDef],
+    key: str,
+    ctx: EvalCtx,
+    depth: u64,
+) -> (FlagValue, Option<str>) {
+    if depth > 16u64 {
+        return (FlagValue.Bool { on: false }, .None)
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0..all_flags.len {
+        if all_flags[i].key == key {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(fi) = found_idx else { return (FlagValue.Bool { on: false }, .None) }
+    let f = all_flags[fi]
+    if !f.active { return (FlagValue.Bool { on: false }, .None) }
+
+    // Runtime & evaluation context checks
+    if f.evaluation_runtime is .Some(rt) && !rt.is_empty() && !ctx.runtime.is_empty() {
+        if rt != "all" && rt != ctx.runtime {
+            return (FlagValue.Bool { on: false }, .None)
+        }
+    }
+    if !f.evaluation_contexts.is_empty() && !ctx.contexts.is_empty() {
+        let matched_ctx = false
+        for ec in f.evaluation_contexts {
+            if ctx.contexts.contains(ec) { matched_ctx = true; break }
+        }
+        if !matched_ctx { return (FlagValue.Bool { on: false }, .None) }
+    }
+
+    // Cycle-safe flag dependencies
+    for dep_k in f.depends_on {
+        if dep_k == key { return (FlagValue.Bool { on: false }, .None) }
+        let (dv, _dp) = eval_flag_by_key(all_flags, dep_k, ctx, depth + 1u64)
+        if !dv.is_truthy() {
+            return (FlagValue.Bool { on: false }, .None)
+        }
+    }
+
+    // Cohort filter
+    if f.cohort_id is .Some(cid) && !cid.is_empty() {
+        let in_c = match ctx.cohort_bitmaps.get_cloned_str(cid.lower()) {
+            .Some(bm) => bm.contains(ctx.person_id.to_u32()),
+            .None => false,
+        }
+        if !in_c { return (FlagValue.Bool { on: false }, .None) }
+    }
+
+    // Property filters (against group props when group_type set, else person props)
+    let use_props = if f.group_type is .Some(gt) && !gt.is_empty() {
+        ctx.group_props
+    } else {
+        ctx.person_props
+    }
+    for filt in f.filters {
+        if !match_filter(filt, use_props) {
+            return (FlagValue.Bool { on: false }, .None)
+        }
+    }
+
+    // Choose bucketing ID (group_key / device_id / distinct_id)
+    let bucket_id = if f.group_type is .Some(gt) && !gt.is_empty() && !ctx.group_key.is_empty() {
+        ctx.group_key
+    } else if (f.bucketing_identifier ?? "distinct_id") == "device_id" && !ctx.device_id.is_empty() {
+        ctx.device_id
+    } else {
+        ctx.distinct_id
+    }
+
+    let h = posthog_hash(f.key, bucket_id, "")
+    if h >= (f.rollout_percentage.to_f64() / 100.0) {
+        return (FlagValue.Bool { on: false }, .None)
+    }
+
+    // Multivariate variant selection using PostHog's "variant" salt
+    if !f.variants.is_empty() {
+        let vh = posthog_hash(f.key, bucket_id, "variant")
+        let cum = 0.0
+        for v in f.variants {
+            cum += v.rollout_percentage.to_f64() / 100.0
+            if vh < cum {
+                let p = if v.payload_json.is_some() { v.payload_json.clone() } else { f.payload_json.clone() }
+                return (FlagValue.Variant { key: v.key.clone() }, p)
+            }
+        }
+        return (FlagValue.Bool { on: false }, .None)
+    }
+
+    (FlagValue.Bool { on: true }, f.payload_json.clone())
+}
+
+/// Evaluate all flags into PostHog `/flags/?v=2` JSON payload.
+pub fn eval_all_json(all_flags: [FlagDef], ctx: EvalCtx) -> str {
+    let ff = std.bytes.Bytes.new()
+    let pl = std.bytes.Bytes.new()
+    ff.push_byte(123u8)
+    pl.push_byte(123u8)
+    let first_f = true
+    let first_p = true
+    for i in 0..all_flags.len {
+        let key = all_flags[i].key
+        let (fv, fp) = eval_flag_by_key(all_flags, key, ctx, 0u64)
+        if !first_f { ff.push_byte(44u8) }
+        first_f = false
+        std.json.push_str_with(mut ff, key, std.json.PutStrOptions {})
+        ff.push_byte(58u8)
+        ff.push_str(fv.to_json())
+        if fv.is_truthy() {
+            if fp is .Some(pjson) && !pjson.is_empty() && pjson != "null" {
+                if !first_p { pl.push_byte(44u8) }
+                first_p = false
+                std.json.push_str_with(mut pl, key, std.json.PutStrOptions {})
+                pl.push_byte(58u8)
+                std.json.push_str_with(mut pl, pjson, std.json.PutStrOptions {})
+            }
+        }
+    }
+    ff.push_byte(125u8)
+    pl.push_byte(125u8)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"featureFlags\":")
+    out.push_bytes(ff.view_of())
+    out.push_str(",\"featureFlagPayloads\":")
+    out.push_bytes(pl.view_of())
+    out.push_str(",\"errorsWhileComputingFlags\":false}")
+    out.to_str() catch { _ => "{\"featureFlags\":{},\"featureFlagPayloads\":{},\"errorsWhileComputingFlags\":false}" }
+}
+
+priv fn flags_path(root_dir: str, project_id: str) -> str {
+    std.path.join(std.path.join(std.path.join(root_dir, "projects"), project_id), "flags.json")
+}
+
+pub fn load_project_flags(root_dir: str, project_id: str) -> Vec<FlagDef> needs { std.sys.Fs } {
+    let path = flags_path(root_dir, project_id)
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { return [] }
+    let txt = std.sys.Fs.read_text(path) catch { _ => return [] }
+    std.json.decode<Vec<FlagDef>>(txt) catch { _ => [] }
+}
+
+pub fn save_project_flags(root_dir: str, project_id: str, flags: [FlagDef]) needs { std.sys.Fs } fails { FlagError } {
+    let dir = std.path.join(std.path.join(root_dir, "projects"), project_id)
+    std.sys.Fs.make_dir_all(dir) catch { _ => fail FlagError.Io { msg: "failed to create project dir" } }
+    let path = flags_path(root_dir, project_id)
+    let tmp = "${path}.tmp"
+    std.sys.write_text(tmp, std.json.encode(flags.to_vec())) catch { _ => fail FlagError.Io { msg: "failed to write flags.json" } }
+    std.sys.Fs.rename(tmp, path) catch { _ => fail FlagError.Io { msg: "failed to rename flags.json" } }
+}

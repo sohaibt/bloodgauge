@@ -1,0 +1,19 @@
+namespace bloodgauge.flags
+
+test "flags: sha1 posthog_hash deterministic bounds" {
+    let h1 = posthog_hash("my-flag", "user-123", "")
+    let h2 = posthog_hash("my-flag", "user-123", "")
+    assert(h1 == h2)
+    assert(h1 >= 0.0 && h1 <= 1.0)
+    // FIPS 180-4 test vector: sha1("abc") starts with a9993e36
+    let d = sha1_bytes(std.bytes.of_str("abc").view_of())
+    assert(d[0] == 0xa9u8 && d[1] == 0x99u8 && d[2] == 0x3eu8 && d[3] == 0x36u8)
+}
+
+test "flags: strict validation rejects unknown fields" {
+    let sip = std.crypto.SipKey.from_bytes([1u8; 16])
+    let bad = try parse_and_validate_flag("{\"key\":\"f1\",\"unknown_field\":1}", 1000i64, sip)
+    assert(bad is .Err(_))
+    let good = try parse_and_validate_flag("{\"key\":\"f1\",\"active\":true,\"rollout_percentage\":50}", 1000i64, sip)
+    assert(good is .Ok(_))
+}
