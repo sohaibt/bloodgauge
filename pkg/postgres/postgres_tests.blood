@@ -1,0 +1,10 @@
+namespace bloodgauge.postgres
+
+test "postgres: parse_url and redact_url hide passwords" {
+    let raw = "postgres://bg_user:super_secret_pw@127.0.0.1:5432/analytics"
+    let cfg = parse_url(raw)
+    assert(cfg is .Some(c) && c.host == "127.0.0.1" && c.port == 5432u16 && c.user == "bg_user" && c.database == "analytics")
+    let red = redact_url(raw)
+    assert(!red.contains("super_secret_pw"))
+    assert(red == "postgres://bg_user:***@127.0.0.1:5432/analytics")
+}

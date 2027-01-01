@@ -18,8 +18,10 @@ Package {
         Dep { name: "bloodgauge.sourcemap", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
         Dep { name: "bloodgauge.errors", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
         Dep { name: "bloodgauge.ai", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+        Dep { name: "bloodgauge.alerts", caps: [.Fs, .Clock, .Random, .Env, .Stdio, .Net] }
+        Dep { name: "bloodgauge.postgres", caps: [.Fs, .Clock, .Random, .Env, .Stdio, .Net] }
         Dep { name: "bloodgauge.core", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
-        Dep { name: "bloodgauge.mcp", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+        Dep { name: "bloodgauge.mcp", caps: [.Fs, .Clock, .Random, .Env, .Stdio, .Net] }
         Dep { name: "bloodgauge.bench", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Net, .Clock, .Fs, .Random, .Process, .Scheduler] }
         Dep { name: "sketch", source: .Blood }

@@ -7,6 +7,8 @@ pub struct ServerConfig {
     pub admin_token: str
     pub max_body_bytes: u64
     pub rate_limit_rps: u64
+    pub allow_local_webhooks: bool
+    pub postgres_url: str
 }
 
 /// Bloodgauge v2 HTTP server state backed by multi-project columnar storage.
@@ -152,7 +154,7 @@ priv fn handle_ingest(
     query: str,
     is_identify: bool,
     is_v1_capture: bool,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Net } {
     if body_bytes.len > h.cfg.max_body_bytes {
         h.c_payload_too_large.inc()
         return err_json(413u16, "payload exceeds max size", true)
@@ -213,6 +215,9 @@ priv fn handle_ingest(
     let res_opt = try store.ingest_batch(raw_events.view_of(), tnow, false)
     if res_opt is .Ok(_) {
         index_m3_events(store, raw_events.view_of(), h.sip_key)
+        if !h.cfg.postgres_url.trim().is_empty() {
+            let _ = bloodgauge.postgres.sync_batch(h.cfg.postgres_url, store.root_dir, proj.id, raw_events.view_of(), h.seq_counter, tnow)
+        }
     }
     put_store(mut h, proj.id, move store)
     let res = match res_opt {
@@ -346,7 +351,7 @@ priv struct UpsertFlagReq {
     payload_json: Option<str> = .None
 }
 
-priv fn dispatch(mut h: GaugeHandler, req: http.WireRequest, body_bytes: [u8], rx: [u8]) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn dispatch(mut h: GaugeHandler, req: http.WireRequest, body_bytes: [u8], rx: [u8]) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Net } {
     h.c_requests.inc()
     let method = req.head.method
     let path = http.path(rx, req.head)
@@ -455,6 +460,20 @@ priv fn dispatch(mut h: GaugeHandler, req: http.WireRequest, body_bytes: [u8], r
         return json_resp(200u16, "{\"surveys\":${std.json.encode(items)}}", true)
     }
 
+    if method == http.Method.Post && (path == "/mcp" || path == "/mcp/") {
+        let tok = extract_auth_token(req, rx)
+        if !h.auth.authorize(tok, "events:read", "default") {
+            return err_json(401u16, "unauthorized", false)
+        }
+        let can_write = h.auth.authorize(tok, "admin:*", "default") || h.auth.authorize(tok, "flags:write", "default")
+        let txt = std.text.from_utf8_slice(body_bytes) catch { _ => return err_json(400u16, "invalid UTF-8", false) }
+        let out = bloodgauge.mcp.handle_http_jsonrpc(
+            h.cfg.data_dir, "default", can_write, h.cfg.allow_local_webhooks,
+            h.sip_key, txt, now_ms(),
+        )
+        return json_resp(200u16, out, false)
+    }
+
     // Admin login endpoint
     if method == http.Method.Post && path == "/api/v1/login" {
         if !h.login_limiter.allow(std.sys.Clock.now()) {
@@ -485,6 +504,8 @@ priv fn dispatch(mut h: GaugeHandler, req: http.WireRequest, body_bytes: [u8], r
         let tok = extract_auth_token(req, rx)
         let req_scope = if sub.starts_with("/audit_log") {
             "admin:*"
+        } else if sub.starts_with("/alerts") {
+            if method == http.Method.Get { "events:read" } else { "alerts:write" }
         } else if sub.starts_with("/query") {
             "query:read"
         } else if sub.starts_with("/feature_flags") || sub.starts_with("/remote_config") {
@@ -509,6 +530,10 @@ priv fn dispatch(mut h: GaugeHandler, req: http.WireRequest, body_bytes: [u8], r
         if dispatch_project_m3(h.cfg.data_dir, st, proj_id, sub, method, body_bytes, query, audit_actor(tok), tnow, h.sip_key) is .Some(m3_resp) {
             put_store(mut h, proj_id, move st)
             return m3_resp
+        }
+        if dispatch_project_m4(h.cfg.data_dir, h.cfg.postgres_url, h.cfg.allow_local_webhooks, st, proj_id, sub, method, body_bytes, audit_actor(tok), tnow, h.sip_key) is .Some(m4_resp) {
+            put_store(mut h, proj_id, move st)
+            return m4_resp
         }
 
         if method == http.Method.Post && (sub == "/query" || sub == "/query/") {

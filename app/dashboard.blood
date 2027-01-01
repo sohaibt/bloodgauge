@@ -1,440 +1,241 @@
 namespace bloodgauge
 
-/// Embedded single-binary dashboard HTML (zero external CDN dependencies).
+/// Embedded zero-CDN multi-project Bloodgauge v2 dashboard (dark/light, mobile-safe, live APIs).
 pub fn dashboard_html() -> str {
-    r#"<!DOCTYPE html>
+    r##"<!doctype html>
 <html lang="en" data-theme="dark">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Bloodgauge</title>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Bloodgauge v2</title>
 <style>
-:root{--bg:#0d0f14;--panel:#151821;--panel2:#1b202c;--line:#272d3d;--fg:#e8ecf5;--muted:#8d96ad;--accent:#e11d48;--accent2:#fb7185;--ok:#10b981;--warn:#f59e0b;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sans:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
-[data-theme="light"]{--bg:#f6f7fb;--panel:#ffffff;--panel2:#eef1f6;--line:#d8deea;--fg:#111827;--muted:#5b6476;--accent:#be123c;--accent2:#e11d48;--ok:#047857;--warn:#b45309}
+:root{--bg:#0b0e14;--panel:#121722;--ink:#e8edf5;--muted:#8c9ab0;--line:#222b3d;--accent:#f97316;--ok:#10b981;--err:#ef4444;--r:10px}
+html[data-theme="light"]{--bg:#f4f6fa;--panel:#ffffff;--ink:#0f172a;--muted:#526074;--line:#dbe2ec}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font-family:var(--sans);font-size:14px;line-height:1.45}
-.layout{display:flex;min-height:100vh}
-nav.side{width:220px;background:var(--panel);border-right:1px solid var(--line);padding:16px 12px;display:flex;flex-direction:column;gap:4px;flex-shrink:0}
-.brand{display:flex;align-items:center;gap:10px;padding:6px 8px 16px;font-weight:700;font-size:16px;letter-spacing:-0.02em}
-.dot{width:10px;height:10px;border-radius:99px;background:var(--accent);box-shadow:0 0 0 4px rgba(225,29,72,.2)}
-nav.side button{all:unset;cursor:pointer;padding:9px 12px;border-radius:8px;color:var(--muted);font-weight:500;display:flex;align-items:center;justify-content:space-between}
-nav.side button:hover{background:var(--panel2);color:var(--fg)}
-nav.side button.active{background:rgba(225,29,72,.14);color:var(--accent2)}
-.spacer{flex:1}
-main{flex:1;padding:24px;max-width:1280px;width:100%;margin:0 auto;overflow-x:hidden}
-header.top{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;margin-bottom:20px}
-h1{margin:0;font-size:20px;font-weight:700}
-h2{margin:0 0 12px;font-size:15px;font-weight:600}
-.sub{color:var(--muted);font-size:12px}
-.row{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
-.grid{display:grid;gap:14px}
-.grid4{grid-template-columns:repeat(auto-fit,minmax(190px,1fr))}
-.grid2{grid-template-columns:repeat(auto-fit,minmax(320px,1fr))}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
-.kpi-label{color:var(--muted);font-size:12px;margin-bottom:6px}
-.kpi-val{font-size:28px;font-weight:700;letter-spacing:-0.02em;font-variant-numeric:tabular-nums}
-.kpi-sub{color:var(--muted);font-size:12px;margin-top:4px}
-.btn{background:var(--panel2);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:7px 12px;font-size:13px;font-weight:500;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;gap:6px}
-.btn:hover{border-color:var(--accent)}
-.btn-primary{background:var(--accent);border-color:var(--accent);color:#fff}
-.btn-sm{padding:4px 9px;font-size:12px}
-input,select,textarea{background:var(--panel2);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:7px 10px;font-size:13px;font-family:inherit}
-input[type="range"]{padding:0;accent-color:var(--accent)}
-table{width:100%;border-collapse:collapse;font-size:13px}
-th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line)}
-th{color:var(--muted);font-weight:500;font-size:12px}
-.mono{font-family:var(--mono);font-size:12px}
-.bar-wrap{display:flex;flex-direction:column;gap:10px}
-.bar-row{display:grid;grid-template-columns:160px 1fr 120px;gap:12px;align-items:center}
-.bar-track{height:24px;background:var(--panel2);border-radius:6px;overflow:hidden}
-.bar-fill{height:100%;background:linear-gradient(90deg,var(--accent),var(--accent2));border-radius:6px;transition:width .25s ease}
-.ret-cell{text-align:center;border-radius:4px;font-variant-numeric:tabular-nums;font-size:12px}
-.pill{display:inline-block;padding:2px 8px;border-radius:99px;font-size:11px;font-weight:600;background:var(--panel2);color:var(--muted)}
-.pill.ok{background:rgba(16,185,129,.15);color:var(--ok)}
-.pill.warn{background:rgba(245,158,11,.15);color:var(--warn)}
-pre.code{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:12px;overflow-x:auto;font-family:var(--mono);font-size:12px;margin:8px 0}
-.view{display:none}
-.view.active{display:block}
-.spark{display:flex;align-items:flex-end;gap:4px;height:80px;padding-top:8px}
-.spark div{flex:1;background:var(--accent);opacity:.85;border-radius:3px 3px 0 0;min-height:2px}
-#auth-overlay{position:fixed;inset:0;background:rgba(13,15,20,.92);display:none;align-items:center;justify-content:center;z-index:50;padding:16px}
-#auth-overlay .card{max-width:380px;width:100%}
-.mobile-nav{display:none}
-@media(max-width:768px){
-  .layout{flex-direction:column}
-  nav.side{display:none}
-  .mobile-nav{display:flex;overflow-x:auto;gap:6px;background:var(--panel);border-bottom:1px solid var(--line);padding:10px 12px}
-  .mobile-nav button{all:unset;cursor:pointer;white-space:nowrap;padding:6px 10px;border-radius:8px;color:var(--muted);font-size:13px}
-  .mobile-nav button.active{background:rgba(225,29,72,.14);color:var(--accent2)}
-  main{padding:14px}
-  .bar-row{grid-template-columns:1fr}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--ink);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;overflow-x:hidden;max-width:100vw}
+.wrap{display:grid;grid-template-columns:220px minmax(0,1fr);min-height:100vh}
+nav{background:var(--panel);border-right:1px solid var(--line);padding:14px 10px;display:flex;flex-direction:column;gap:4px}
+.brand{display:flex;align-items:center;gap:8px;font-weight:700;font-size:16px;padding:6px 10px 12px}
+nav button{background:none;border:0;color:var(--muted);text-align:left;padding:8px 10px;border-radius:8px;cursor:pointer;font-size:13px;white-space:nowrap}
+nav button:hover,nav button.active{background:rgba(249,115,22,.14);color:var(--ink)}
+main{padding:18px 20px;min-width:0;max-width:100%}
+header{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:16px}
+.ctl{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+select,input,textarea{background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:7px 10px;font:inherit;max-width:100%}
+.btn{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:7px 12px;cursor:pointer;font-weight:600;font-size:13px}
+.btn.sec{background:var(--panel);color:var(--ink);border:1px solid var(--line)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:16px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:14px;min-width:0;overflow-x:auto}
+.kpi{font-size:24px;font-weight:700;margin-top:4px}
+.lbl{color:var(--muted);font-size:12px}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th,td{padding:7px 8px;border-bottom:1px solid var(--line);text-align:left;word-break:break-word}
+pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;overflow-x:auto;font-size:12px;max-width:100%}
+canvas{max-width:100%;background:var(--bg);border:1px solid var(--line);border-radius:8px}
+.view{display:none}.view.active{display:block}
+.gate{position:fixed;inset:0;background:rgba(0,0,0,.72);display:flex;align-items:center;justify-content:center;padding:16px;z-index:50}
+.gate.hidden{display:none}
+.gate .card{width:100%;max-width:360px}
+@media(max-width:820px){
+.wrap{grid-template-columns:minmax(0,1fr)}
+nav{flex-direction:row;overflow-x:auto;border-right:0;border-bottom:1px solid var(--line);padding:8px}
+.brand{padding:4px 8px}
+main{padding:12px}
 }
 </style>
 </head>
 <body>
-<div id="auth-overlay">
+<div id="gate" class="gate hidden">
   <div class="card">
-    <h2>Admin Sign-In</h2>
-    <p class="sub">Enter your <span class="mono">BLOODGAUGE_ADMIN_TOKEN</span> to access the dashboard.</p>
-    <div class="row" style="margin-top:12px">
-      <input id="auth-token" type="password" placeholder="Admin token" style="flex:1">
-      <button class="btn btn-primary" onclick="doLogin()">Sign In</button>
-    </div>
-    <p id="auth-err" class="sub" style="color:var(--accent2);margin-top:8px"></p>
+    <h3 style="margin:0 0 8px">Sign in to Bloodgauge</h3>
+    <p class="lbl" style="margin:0 0 12px">Enter your admin token or scoped Personal API Key.</p>
+    <input id="tokIn" type="password" placeholder="Admin token or phx_..." style="width:100%;margin-bottom:10px"/>
+    <button class="btn" style="width:100%" onclick="doLogin()">Unlock</button>
+    <div id="loginErr" class="lbl" style="color:var(--err);margin-top:8px"></div>
   </div>
 </div>
-
-<div class="layout">
-  <nav class="side">
-    <div class="brand"><span class="dot"></span>Bloodgauge</div>
-    <button class="active" data-v="overview" onclick="showView('overview')">Overview</button>
-    <button data-v="funnels" onclick="showView('funnels')">Funnels</button>
-    <button data-v="retention" onclick="showView('retention')">Retention</button>
-    <button data-v="events" onclick="showView('events')">Live Events &amp; Persons</button>
-    <button data-v="flags" onclick="showView('flags')">Feature Flags</button>
-    <button data-v="setup" onclick="showView('setup')">Setup Wizard</button>
-    <div class="spacer"></div>
-    <button onclick="toggleTheme()">Toggle Theme</button>
+<div class="wrap">
+  <nav>
+    <div class="brand">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#f97316" stroke-width="2.4"><circle cx="12" cy="12" r="9"/><path d="M12 12l4-5"/><circle cx="12" cy="12" r="1.5" fill="#f97316"/></svg>
+      <span>Bloodgauge</span>
+    </div>
+    <button class="active" data-v="overview">Overview</button>
+    <button data-v="hogql">HogQL SQL</button>
+    <button data-v="insights">Insights</button>
+    <button data-v="flags">Feature Flags</button>
+    <button data-v="experiments">Experiments</button>
+    <button data-v="surveys">Surveys</button>
+    <button data-v="replays">Replays</button>
+    <button data-v="heatmaps">Heatmaps</button>
+    <button data-v="errors">Errors</button>
+    <button data-v="ai">AI Costs</button>
+    <button data-v="alerts">Alerts</button>
+    <button data-v="audit">Audit &amp; Stream</button>
+    <button data-v="settings">Projects &amp; GDPR</button>
   </nav>
-  <div class="mobile-nav">
-    <button class="active" data-v="overview" onclick="showView('overview')">Overview</button>
-    <button data-v="funnels" onclick="showView('funnels')">Funnels</button>
-    <button data-v="retention" onclick="showView('retention')">Retention</button>
-    <button data-v="events" onclick="showView('events')">Events</button>
-    <button data-v="flags" onclick="showView('flags')">Flags</button>
-    <button data-v="setup" onclick="showView('setup')">Setup</button>
-    <button onclick="toggleTheme()">Theme</button>
-  </div>
-
   <main>
+    <header>
+      <h2 id="title" style="margin:0">Overview</h2>
+      <div class="ctl">
+        <select id="projSel" onchange="loadAll()"></select>
+        <button class="btn sec" onclick="toggleTheme()">Theme</button>
+        <button class="btn sec" onclick="loadAll()">Refresh</button>
+        <button class="btn sec" onclick="logout()">Token</button>
+      </div>
+    </header>
+
     <section id="v-overview" class="view active">
-      <header class="top">
-        <div>
-          <h1>Overview</h1>
-          <div class="sub">Single-binary PostHog-compatible analytics engine</div>
-        </div>
-        <div class="row">
-          <select id="ov-days" onchange="loadOverview()">
-            <option value="7">Last 7 days</option>
-            <option value="14">Last 14 days</option>
-            <option value="30">Last 30 days</option>
-          </select>
-          <button class="btn" onclick="loadOverview()">Refresh</button>
-        </div>
-      </header>
-      <div class="grid grid4" style="margin-bottom:14px">
-        <div class="card"><div class="kpi-label">DAU (HyperLogLog)</div><div class="kpi-val" id="k-dau">-</div><div class="kpi-sub" id="k-dau-sub">exact: -</div></div>
-        <div class="card"><div class="kpi-label">WAU (7d)</div><div class="kpi-val" id="k-wau">-</div><div class="kpi-sub">rolling sketch</div></div>
-        <div class="card"><div class="kpi-label">MAU (30d)</div><div class="kpi-val" id="k-mau">-</div><div class="kpi-sub">rolling sketch</div></div>
-        <div class="card"><div class="kpi-label">Total Events</div><div class="kpi-val" id="k-total">-</div><div class="kpi-sub" id="k-prev">prev period: -</div></div>
+      <div class="grid">
+        <div class="card"><div class="lbl">Event Definitions</div><div class="kpi" id="k-ev">-</div></div>
+        <div class="card"><div class="lbl">Feature Flags</div><div class="kpi" id="k-fl">-</div></div>
+        <div class="card"><div class="lbl">Error Issues</div><div class="kpi" id="k-er">-</div></div>
+        <div class="card"><div class="lbl">AI Spend (USD)</div><div class="kpi" id="k-ai">-</div></div>
       </div>
-      <div class="grid grid2">
-        <div class="card">
-          <h2>Daily Event Volume</h2>
-          <div id="ov-spark" class="spark"></div>
-          <div class="sub" id="ov-spark-range" style="margin-top:6px"></div>
-        </div>
-        <div class="card">
-          <h2>Runtime Telemetry</h2>
-          <div class="grid" style="grid-template-columns:1fr 1fr;gap:10px">
-            <div><div class="kpi-label">Queue Depth</div><div class="mono" id="t-queue">0</div></div>
-            <div><div class="kpi-label">Ingested</div><div class="mono" id="t-ingested">0</div></div>
-            <div><div class="kpi-label">Flushed</div><div class="mono" id="t-flushed">0</div></div>
-            <div><div class="kpi-label">Deduped</div><div class="mono" id="t-deduped">0</div></div>
-          </div>
-          <div class="row" style="margin-top:12px">
-            <a class="btn btn-sm" href="/api/v1/export?format=csv">Export CSV</a>
-            <a class="btn btn-sm" href="/api/v1/export?format=ndjson">Export NDJSON</a>
-            <a class="btn btn-sm" href="/metrics">Prometheus /metrics</a>
-          </div>
-        </div>
-      </div>
-      <div class="card" style="margin-top:14px">
-        <h2>Top Events</h2>
-        <table><thead><tr><th>Event</th><th>Count</th><th>Unique Users</th></tr></thead><tbody id="ov-top"></tbody></table>
-      </div>
+      <div class="card"><div class="lbl" style="margin-bottom:8px">Recent Events</div><div id="ov-table"></div></div>
     </section>
 
-    <section id="v-funnels" class="view">
-      <header class="top">
-        <div><h1>Funnels Builder</h1><div class="sub">Ordered multi-step conversion via Roaring bitmaps</div></div>
-      </header>
-      <div class="card" style="margin-bottom:14px">
-        <div class="row">
-          <input id="fn-steps" value="signup, onboarding, activate, upgrade" style="flex:1;min-width:240px" placeholder="Comma-separated event names (2-5)">
-          <select id="fn-days"><option value="7">7d</option><option value="14" selected>14d</option><option value="30">30d</option></select>
-          <select id="fn-win"><option value="1">1h window</option><option value="24" selected>24h window</option><option value="168">7d window</option></select>
-          <button class="btn btn-primary" onclick="runFunnel()">Run Funnel</button>
-        </div>
-      </div>
+    <section id="v-hogql" class="view">
       <div class="card">
-        <div class="row" style="justify-content:space-between;margin-bottom:12px">
-          <h2 style="margin:0">Step Conversion</h2>
-          <span class="pill" id="fn-time">-</span>
+        <textarea id="sqlBox" rows="4" style="width:100%">SELECT event, count() AS c FROM events GROUP BY event ORDER BY c DESC LIMIT 20</textarea>
+        <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn" onclick="runSql()">Run HogQL</button>
+          <button class="btn sec" onclick="runSql('csv')">Export CSV</button>
         </div>
-        <div id="fn-bars" class="bar-wrap"></div>
+        <pre id="sqlOut">Ready.</pre>
       </div>
     </section>
 
-    <section id="v-retention" class="view">
-      <header class="top">
-        <div><h1>Retention Matrix</h1><div class="sub">Cohort retention heatmap powered by bitmap intersections</div></div>
-      </header>
-      <div class="card" style="margin-bottom:14px">
-        <div class="row">
-          <input id="ret-start" value="signup" placeholder="Start event">
-          <input id="ret-return" value="activate" placeholder="Return event">
-          <select id="ret-unit"><option value="week" selected>Weekly</option><option value="day">Daily</option></select>
-          <select id="ret-periods"><option value="4">4 periods</option><option value="6" selected>6 periods</option><option value="8">8 periods</option></select>
-          <button class="btn btn-primary" onclick="loadRetention()">Compute</button>
+    <section id="v-insights" class="view">
+      <div class="card" style="margin-bottom:12px">
+        <div class="lbl" style="margin-bottom:6px">Trends (with period-over-period), Funnels, Retention, Cohorts</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn" onclick="runTrends()">Run Trends</button>
+          <button class="btn sec" onclick="runFunnel()">Run Funnel</button>
+          <button class="btn sec" onclick="runRet()">Run Retention</button>
+          <button class="btn sec" onclick="loadCohorts()">Load Cohorts</button>
         </div>
-      </div>
-      <div class="card" style="overflow-x:auto">
-        <div class="row" style="justify-content:space-between;margin-bottom:10px">
-          <h2 style="margin:0">Cohort Grid</h2>
-          <span class="pill" id="ret-time">-</span>
-        </div>
-        <table id="ret-table"></table>
+        <pre id="insOut">Select an insight to query.</pre>
       </div>
     </section>
 
-    <section id="v-events" class="view">
-      <header class="top">
-        <div><h1>Live Events &amp; Persons</h1><div class="sub">Real-time SSE tail and recent person records</div></div>
-        <div class="row">
-          <input id="ev-filter" placeholder="Filter event_name">
-          <button class="btn" onclick="loadEvents()">Reload</button>
-          <button class="btn btn-sm" id="sse-btn" onclick="toggleSse()">Live SSE: Off</button>
-        </div>
-      </header>
-      <div class="grid grid2">
-        <div class="card" style="overflow-x:auto">
-          <h2>Recent Events</h2>
-          <table><thead><tr><th>Event</th><th>Distinct ID</th><th>Time</th></tr></thead><tbody id="ev-body"></tbody></table>
-        </div>
-        <div class="card" style="overflow-x:auto">
-          <h2>Persons</h2>
-          <table><thead><tr><th>ID</th><th>Distinct IDs</th><th>Properties</th></tr></thead><tbody id="pr-body"></tbody></table>
-        </div>
-      </div>
-    </section>
-
-    <section id="v-flags" class="view">
-      <header class="top">
-        <div><h1>Feature Flags</h1><div class="sub">Deterministic rollout percentages cached in memory (&lt; 2 ms p95)</div></div>
-      </header>
-      <div class="card" style="margin-bottom:14px">
-        <h2>Create / Update Flag</h2>
-        <div class="row">
-          <input id="fl-key" placeholder="flag_key (e.g. new_checkout)">
-          <label class="row" style="gap:6px"><input type="checkbox" id="fl-enabled" checked> Enabled</label>
-          <label class="row" style="gap:6px">Rollout <input type="range" id="fl-pct" min="0" max="100" value="100" oninput="document.getElementById('fl-pct-v').textContent=this.value+'%'"><span id="fl-pct-v" class="mono">100%</span></label>
-          <input id="fl-filters" placeholder='Filters JSON (default [])' style="min-width:190px">
-          <button class="btn btn-primary" onclick="saveFlag()">Save Flag</button>
-        </div>
-      </div>
-      <div class="card" style="overflow-x:auto">
-        <h2>Active Flags</h2>
-        <table><thead><tr><th>Key</th><th>Status</th><th>Rollout</th><th>Filters</th><th>Action</th></tr></thead><tbody id="fl-body"></tbody></table>
-      </div>
-    </section>
-
-    <section id="v-setup" class="view">
-      <header class="top">
-        <div><h1>Setup Wizard</h1><div class="sub">Swap one URL in your existing PostHog SDK</div></div>
-        <span class="pill warn" id="setup-status">Waiting for first event...</span>
-      </header>
-      <div class="card" style="margin-bottom:14px">
-        <h2>posthog-js (Browser)</h2>
-        <pre class="code" id="snip-js"></pre>
-      </div>
-      <div class="card" style="margin-bottom:14px">
-        <h2>posthog-node (Server)</h2>
-        <pre class="code" id="snip-node"></pre>
-      </div>
+    <section id="v-flags" class="view"><div class="card"><div id="flagsOut"></div></div></section>
+    <section id="v-experiments" class="view"><div class="card"><div id="expOut"></div></div></section>
+    <section id="v-surveys" class="view"><div class="card"><div id="survOut"></div></div></section>
+    <section id="v-replays" class="view"><div class="card"><div id="repOut"></div></div></section>
+    <section id="v-heatmaps" class="view">
       <div class="card">
-        <h2>curl Test</h2>
-        <pre class="code" id="snip-curl"></pre>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+          <input id="hmUrl" placeholder="URL filter"/>
+          <button class="btn" onclick="loadHeatmaps()">Load Heatmap</button>
+        </div>
+        <canvas id="hmCanvas" width="640" height="320"></canvas>
       </div>
+    </section>
+    <section id="v-errors" class="view"><div class="card"><div id="errOut"></div></div></section>
+    <section id="v-ai" class="view"><div class="card"><pre id="aiOut"></pre></div></section>
+    <section id="v-alerts" class="view">
+      <div class="card">
+        <button class="btn" onclick="evalAlerts()" style="margin-bottom:8px">Evaluate Rules</button>
+        <pre id="alOut"></pre>
+      </div>
+    </section>
+    <section id="v-audit" class="view">
+      <div class="card" style="margin-bottom:12px"><div class="lbl">Audit Log</div><pre id="audOut"></pre></div>
+      <div class="card"><div class="lbl">Live SSE Stream</div><pre id="sseOut"></pre></div>
+    </section>
+    <section id="v-settings" class="view">
+      <div class="card" style="margin-bottom:12px"><div class="lbl">Postgres Replica Status</div><pre id="pgOut"></pre></div>
+      <div class="card"><div class="lbl">GDPR Physical Compaction</div><button class="btn" onclick="runCompact()" style="margin-top:8px">Compact Tombstones</button><pre id="gdprOut"></pre></div>
     </section>
   </main>
 </div>
-
 <script>
-const host = window.location.origin;
-let projKey = 'phc_bloodgauge_default';
-let sseSrc = null;
-let flagCache = {};
-let sseLastId = 0;
-let sseSeenIds = new Set();
-
-function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-function showView(v){
-  document.querySelectorAll('.view').forEach(el=>el.classList.remove('active'));
-  document.querySelectorAll('[data-v]').forEach(el=>el.classList.toggle('active',el.getAttribute('data-v')===v));
-  document.getElementById('v-'+v).classList.add('active');
-  if(v==='overview')loadOverview();
-  if(v==='funnels')runFunnel();
-  if(v==='retention')loadRetention();
-  if(v==='events'){loadEvents();loadPersons();}
-  if(v==='flags')loadFlags();
-  if(v==='setup')loadSetup();
+let tok = sessionStorage.getItem('bg_tok') || '';
+const $ = id => document.getElementById(id);
+const p = () => $('projSel').value || 'default';
+const hdrs = () => tok ? {'Authorization':'Bearer '+tok,'Content-Type':'application/json'} : {'Content-Type':'application/json'};
+async function api(url, opts={}) {
+  const r = await fetch(url, {...opts, headers:{...hdrs(), ...(opts.headers||{})}});
+  if (r.status === 401) { $('gate').classList.remove('hidden'); throw new Error('unauthorized'); }
+  return r;
 }
-function toggleTheme(){
-  const root=document.documentElement;
-  root.setAttribute('data-theme',root.getAttribute('data-theme')==='dark'?'light':'dark');
+function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+function tbl(rows){
+  if(!Array.isArray(rows)||!rows.length) return '<div class="lbl">No records yet.</div>';
+  const ks = Object.keys(rows[0]).slice(0,6);
+  return '<table><thead><tr>'+ks.map(k=>'<th>'+esc(k)+'</th>').join('')+'</tr></thead><tbody>'+
+    rows.slice(0,40).map(r=>'<tr>'+ks.map(k=>'<td>'+esc(typeof r[k]==='object'?JSON.stringify(r[k]):r[k])+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
 }
-async function api(path,opts){
-  const r=await fetch(path,opts);
-  if(r.status===401){document.getElementById('auth-overlay').style.display='flex';throw new Error('unauthorized');}
-  if(!r.ok)throw new Error('HTTP '+r.status);
-  return r.json();
-}
+function toggleTheme(){document.documentElement.dataset.theme=document.documentElement.dataset.theme==='dark'?'light':'dark'}
+function logout(){sessionStorage.removeItem('bg_tok');tok='';$('gate').classList.remove('hidden')}
 async function doLogin(){
-  const tok=document.getElementById('auth-token').value;
-  const r=await fetch('/api/v1/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:tok})});
-  if(r.ok){document.getElementById('auth-overlay').style.display='none';document.getElementById('auth-err').textContent='';loadOverview();}
-  else{document.getElementById('auth-err').textContent='Invalid token';}
+  tok=$('tokIn').value.trim();sessionStorage.setItem('bg_tok',tok);$('loginErr').textContent='';
+  try{await loadProjects();$('gate').classList.add('hidden');await loadAll()}catch(e){$('loginErr').textContent='Invalid token'}
 }
-async function loadOverview(){
-  try{
-    const days=document.getElementById('ov-days').value;
-    const [ov,hl]=await Promise.all([api('/api/v1/overview?days='+days),api('/health')]);
-    document.getElementById('k-dau').textContent=ov.dau_approx.toLocaleString();
-    document.getElementById('k-dau-sub').textContent='exact: '+ov.dau_exact.toLocaleString();
-    document.getElementById('k-wau').textContent=ov.wau_approx.toLocaleString();
-    document.getElementById('k-mau').textContent=ov.mau_approx.toLocaleString();
-    document.getElementById('k-total').textContent=ov.total_events.toLocaleString();
-    document.getElementById('k-prev').textContent='prev period: '+ov.prev_total_events.toLocaleString();
-    document.getElementById('t-queue').textContent=hl.queue_depth??0;
-    document.getElementById('t-ingested').textContent=hl.total_enqueued??0;
-    document.getElementById('t-flushed').textContent=hl.total_flushed??0;
-    document.getElementById('t-deduped').textContent=hl.total_deduped??0;
-    const maxEv=Math.max(1,...(ov.daily||[]).map(d=>d.events));
-    document.getElementById('ov-spark').innerHTML=(ov.daily||[]).map(d=>`<div title="${d.day_ymd}: ${d.events}" style="height:${Math.max(4,Math.round(d.events*100/maxEv))}%"></div>`).join('');
-    if(ov.daily&&ov.daily.length){document.getElementById('ov-spark-range').textContent=ov.daily[0].day_ymd+' to '+ov.daily[ov.daily.length-1].day_ymd;}
-    document.getElementById('ov-top').innerHTML=(ov.top_events||[]).map(e=>`<tr><td class="mono">${esc(e.event_name)}</td><td>${e.count.toLocaleString()}</td><td>${e.unique_users.toLocaleString()}</td></tr>`).join('')||'<tr><td colspan="3" class="sub">No events yet</td></tr>';
-  }catch(_){}
-}
-async function runFunnel(){
-  try{
-    const steps=document.getElementById('fn-steps').value.split(',').map(s=>s.trim()).filter(Boolean);
-    const days=Number(document.getElementById('fn-days').value);
-    const win=Number(document.getElementById('fn-win').value);
-    const res=await api('/api/v1/funnel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({steps,days,window_hours:win})});
-    document.getElementById('fn-time').textContent=(res.query_ms||0).toFixed(2)+' ms';
-    document.getElementById('fn-bars').innerHTML=(res.steps||[]).map(s=>`<div class="bar-row"><div class="mono">${s.step}. ${esc(s.event_name)}</div><div class="bar-track"><div class="bar-fill" style="width:${Math.max(0,Math.min(100,s.conversion_from_first))}%"></div></div><div class="mono">${s.count} (${s.conversion_from_first.toFixed(1)}%)</div></div>`).join('');
-  }catch(_){}
-}
-async function loadRetention(){
-  try{
-    const s=encodeURIComponent(document.getElementById('ret-start').value.trim());
-    const r=encodeURIComponent(document.getElementById('ret-return').value.trim());
-    const u=document.getElementById('ret-unit').value;
-    const p=document.getElementById('ret-periods').value;
-    const res=await api(`/api/v1/retention?start_event=${s}&return_event=${r}&unit=${u}&periods=${p}`);
-    document.getElementById('ret-time').textContent=(res.query_ms||0).toFixed(2)+' ms';
-    let h='<thead><tr><th>Cohort</th><th>Size</th>';
-    for(let i=0;i<res.periods;i++)h+=`<th>${u==='week'?'W':'D'}${i}</th>`;
-    h+='</tr></thead><tbody>';
-    (res.rows||[]).forEach(row=>{
-      h+=`<tr><td class="mono">${row.cohort_ymd}</td><td>${row.cohort_size}</td>`;
-      for(let i=0;i<res.periods;i++){
-        if(i<row.pct.length){
-          const pct=row.pct[i];
-          const alpha=(0.08+(pct/100)*0.72).toFixed(2);
-          h+=`<td class="ret-cell" style="background:rgba(225,29,72,${alpha})">${pct.toFixed(0)}%</td>`;
-        }else{h+='<td></td>';}
-      }
-      h+='</tr>';
-    });
-    h+='</tbody>';
-    document.getElementById('ret-table').innerHTML=h;
-  }catch(_){}
-}
-async function loadEvents(){
-  try{
-    const f=encodeURIComponent(document.getElementById('ev-filter').value.trim());
-    const rows=await api('/api/v1/events?limit=50'+(f?'&event_name='+f:''));
-    document.getElementById('ev-body').innerHTML=(rows||[]).map(e=>`<tr><td class="mono">${esc(e.event_name)}</td><td class="mono">${esc(e.distinct_id)}</td><td class="sub">${new Date(e.ts_ms).toISOString().replace('T',' ').slice(0,19)}</td></tr>`).join('')||'<tr><td colspan="3" class="sub">No events yet</td></tr>';
-  }catch(_){}
-}
-async function loadPersons(){
-  try{
-    const rows=await api('/api/v1/persons?limit=30');
-    document.getElementById('pr-body').innerHTML=(rows||[]).map(p=>`<tr><td class="mono">${p.id}</td><td class="mono">${esc((p.distinct_ids||[]).join(', '))}</td><td class="mono">${esc(p.props_json)}</td></tr>`).join('')||'<tr><td colspan="3" class="sub">No persons yet</td></tr>';
-  }catch(_){}
-}
-function toggleSse(){
-  const btn=document.getElementById('sse-btn');
-  if(sseSrc){sseSrc.close();sseSrc=null;btn.textContent='Live SSE: Off';return;}
-  sseSrc=new EventSource('/api/v1/stream'+(sseLastId>0?'?after_id='+sseLastId:''));
-  btn.textContent='Live SSE: On';
-  sseSrc.onmessage=ev=>{
-    try{
-      const e=JSON.parse(ev.data);
-      if(e.id&&sseSeenIds.has(e.id))return;
-      if(e.id){sseSeenIds.add(e.id);if(e.id>sseLastId)sseLastId=e.id;}
-      const tb=document.getElementById('ev-body');
-      const tr=document.createElement('tr');
-      tr.innerHTML=`<td class="mono">${esc(e.event_name)}</td><td class="mono">${esc(e.distinct_id)}</td><td class="sub">${new Date(e.ts_ms).toISOString().replace('T',' ').slice(0,19)}</td>`;
-      tb.insertBefore(tr,tb.firstChild);
-      while(tb.children.length>50)tb.removeChild(tb.lastChild);
-    }catch(_){}
-  };
-}
-async function loadFlags(){
-  try{
-    const flags=await api('/api/v1/flags');
-    flagCache={};
-    (flags||[]).forEach(f=>{flagCache[f.flag_key]=f;});
-    document.getElementById('fl-body').innerHTML=(flags||[]).map(f=>`<tr><td class="mono">${esc(f.flag_key)}</td><td><span class="pill ${f.enabled?'ok':'warn'}">${f.enabled?'Enabled':'Off'}</span></td><td class="mono">${f.rollout_pct}%</td><td class="mono">${esc(f.filters_json)}</td><td><button class="btn btn-sm" data-action="toggle-flag" data-key="${esc(f.flag_key)}">${f.enabled?'Disable':'Enable'}</button> <button class="btn btn-sm" data-action="del-flag" data-key="${esc(f.flag_key)}">Delete</button></td></tr>`).join('')||'<tr><td colspan="5" class="sub">No feature flags yet</td></tr>';
-  }catch(_){}
-}
-document.getElementById('fl-body').addEventListener('click',ev=>{
-  const btn=ev.target.closest('button[data-action]');
-  if(!btn)return;
-  const key=btn.getAttribute('data-key');
-  const f=flagCache[key];
-  if(btn.getAttribute('data-action')==='toggle-flag'&&f){
-    toggleFlag(f);
-  }else if(btn.getAttribute('data-action')==='del-flag'){
-    delFlag(key);
-  }
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('nav button').forEach(x=>x.classList.remove('active'));
+  document.querySelectorAll('.view').forEach(x=>x.classList.remove('active'));
+  b.classList.add('active');$('v-'+b.dataset.v).classList.add('active');$('title').textContent=b.textContent;
 });
-async function saveFlag(){
-  const key=document.getElementById('fl-key').value.trim();
-  if(!key)return;
-  const enabled=document.getElementById('fl-enabled').checked;
-  const rollout_pct=Number(document.getElementById('fl-pct').value);
-  const filters_json=document.getElementById('fl-filters').value.trim()||'[]';
-  await api('/api/v1/flags',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({flag_key:key,enabled,rollout_pct,filters_json,payload_json:'null'})});
-  document.getElementById('fl-key').value='';
-  loadFlags();
+async function loadProjects(){
+  const r = await api('/api/v1/projects');
+  const ps = await r.json();
+  const sel = $('projSel'); const cur = sel.value;
+  sel.innerHTML = (Array.isArray(ps)&&ps.length?ps:[{id:'default',name:'default'}]).map(x=>'<option value="'+esc(x.id)+'">'+esc(x.name||x.id)+'</option>').join('');
+  if(cur) sel.value=cur;
 }
-async function toggleFlag(f){
-  await api('/api/v1/flags',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({flag_key:f.flag_key,enabled:!f.enabled,rollout_pct:f.rollout_pct,filters_json:f.filters_json||'[]',payload_json:f.payload_json||'null'})});
-  loadFlags();
-}
-async function delFlag(key){
-  await api('/api/v1/flags/'+encodeURIComponent(key),{method:'DELETE'});
-  loadFlags();
-}
-async function loadSetup(){
+async function loadAll(){
+  const id = encodeURIComponent(p());
   try{
-    const info=await api('/api/v1/project');
-    if(info&&info.public_key)projKey=info.public_key;
-    const ov=await api('/api/v1/overview?days=30');
-    const st=document.getElementById('setup-status');
-    if(ov.total_events>0){st.className='pill ok';st.textContent=ov.total_events+' events received';}
-    else{st.className='pill warn';st.textContent='Waiting for first event...';}
-  }catch(_){}
-  document.getElementById('snip-js').textContent=`import posthog from 'posthog-js'\nposthog.init('${projKey}', {\n  api_host: '${host}',\n  person_profiles: 'identified_only'\n})`;
-  document.getElementById('snip-node').textContent=`import { PostHog } from 'posthog-node'\nconst client = new PostHog('${projKey}', { host: '${host}' })\nclient.capture({ distinctId: 'user_1', event: 'signup' })`;
-  document.getElementById('snip-curl').textContent=`curl -X POST ${host}/capture/ \\\n  -H 'Content-Type: application/json' \\\n  -d '{"api_key":"${projKey}","event":"signup","distinct_id":"user_1"}'`;
+    const [ed,fl,er,ai,ev,ex,su,rp,al,pg] = await Promise.all([
+      api('/api/projects/'+id+'/event_definitions/').then(r=>r.json()).catch(()=>[]),
+      api('/api/projects/'+id+'/feature_flags/').then(r=>r.json()).catch(()=>[]),
+      api('/api/projects/'+id+'/error_tracking/issues/').then(r=>r.json()).catch(()=>[]),
+      api('/api/projects/'+id+'/ai/overview/').then(r=>r.json()).catch(()=>({})),
+      api('/api/projects/'+id+'/events/?limit=20').then(r=>r.json()).catch(()=>[]),
+      api('/api/projects/'+id+'/experiments/').then(r=>r.json()).catch(()=>[]),
+      api('/api/projects/'+id+'/surveys/').then(r=>r.json()).catch(()=>[]),
+      api('/api/projects/'+id+'/session_recordings/').then(r=>r.json()).catch(()=>[]),
+      api('/api/projects/'+id+'/alerts/').then(r=>r.json()).catch(()=>[]),
+      api('/api/projects/'+id+'/postgres/status').then(r=>r.json()).catch(()=>({})),
+    ]);
+    $('k-ev').textContent=Array.isArray(ed)?ed.length:0;
+    $('k-fl').textContent=Array.isArray(fl)?fl.length:0;
+    $('k-er').textContent=Array.isArray(er)?er.length:0;
+    $('k-ai').textContent='$'+Number(ai.total_cost_usd||0).toFixed(4);
+    $('ov-table').innerHTML=tbl(ev);
+    $('flagsOut').innerHTML=tbl(fl);
+    $('expOut').innerHTML=tbl(ex);
+    $('survOut').innerHTML=tbl(su);
+    $('repOut').innerHTML=tbl(rp);
+    $('errOut').innerHTML=tbl(er);
+    $('aiOut').textContent=JSON.stringify(ai,null,2);
+    $('alOut').textContent=JSON.stringify(al,null,2);
+    $('pgOut').textContent=JSON.stringify(pg,null,2);
+    api('/api/projects/'+id+'/audit_log/').then(r=>r.json()).then(d=>$('audOut').textContent=JSON.stringify(d,null,2)).catch(()=>$('audOut').textContent='admin scope required');
+    api('/api/projects/'+id+'/stream').then(r=>r.text()).then(t=>$('sseOut').textContent=t.slice(0,2000)).catch(()=>{});
+  }catch(e){}
 }
-loadOverview();
+async function runSql(fmt){
+  const q=fmt?'?format='+fmt:'';
+  const r=await api('/api/projects/'+encodeURIComponent(p())+'/query/'+q,{method:'POST',body:JSON.stringify({query:{kind:'HogQLQuery',query:$('sqlBox').value}})});
+  $('sqlOut').textContent=await r.text();
+}
+async function runTrends(){const r=await api('/api/projects/'+encodeURIComponent(p())+'/query/',{method:'POST',body:JSON.stringify({query:{kind:'TrendsQuery',event_name:'$pageview',math:'total',interval:'day',compare:true}})});$('insOut').textContent=JSON.stringify(await r.json(),null,2)}
+async function runFunnel(){const r=await api('/api/projects/'+encodeURIComponent(p())+'/query/',{method:'POST',body:JSON.stringify({query:{kind:'FunnelsQuery',steps:['$pageview','signup','purchase'],window_seconds:86400}})});$('insOut').textContent=JSON.stringify(await r.json(),null,2)}
+async function runRet(){const r=await api('/api/projects/'+encodeURIComponent(p())+'/query/',{method:'POST',body:JSON.stringify({query:{kind:'RetentionQuery',start_event:'$pageview',return_event:'$pageview',unit:'day'}})});$('insOut').textContent=JSON.stringify(await r.json(),null,2)}
+async function loadCohorts(){const r=await api('/api/projects/'+encodeURIComponent(p())+'/cohorts/');$('insOut').textContent=JSON.stringify(await r.json(),null,2)}
+async function loadHeatmaps(){
+  const r=await api('/api/projects/'+encodeURIComponent(p())+'/heatmaps/?url='+encodeURIComponent($('hmUrl').value));
+  const bins=await r.json();const cv=$('hmCanvas');const ctx=cv.getContext('2d');ctx.clearRect(0,0,cv.width,cv.height);
+  (Array.isArray(bins)?bins:[]).forEach(b=>{ctx.fillStyle='rgba(249,115,22,'+Math.min(0.9,0.2+b.count*0.15)+')';ctx.beginPath();ctx.arc(b.x%cv.width,b.y%cv.height,12+Math.min(20,b.count*3),0,Math.PI*2);ctx.fill()});
+}
+async function evalAlerts(){const r=await api('/api/projects/'+encodeURIComponent(p())+'/alerts/evaluate',{method:'POST',body:'{}'});$('alOut').textContent=JSON.stringify(await r.json(),null,2)}
+async function runCompact(){const r=await api('/api/projects/'+encodeURIComponent(p())+'/compact',{method:'POST',body:'{}'});$('gdprOut').textContent=JSON.stringify(await r.json(),null,2)}
+(async()=>{try{await loadProjects();await loadAll()}catch(e){}})();
 </script>
 </body>
-</html>"#
+</html>
+"##
 }

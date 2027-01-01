@@ -30,6 +30,8 @@ pub fn main() -> u8 {
             let admin_token = std.sys.Env.var("BLOODGAUGE_ADMIN_TOKEN") ?? ""
             let max_body = std.num.parse_u64(std.sys.Env.var("BLOODGAUGE_MAX_BODY_BYTES") ?? "4194304") catch { _ => 4194304u64 }
             let rps = std.num.parse_u64(std.sys.Env.var("BLOODGAUGE_RATE_LIMIT_RPS") ?? "5000") catch { _ => 5000u64 }
+            let allow_local_webhooks = false
+            let postgres_url = std.sys.Env.var("BLOODGAUGE_POSTGRES_URL") ?? ""
             let i = 1u64
             while i < args.len() {
                 let a = args[i]
@@ -51,6 +53,12 @@ pub fn main() -> u8 {
                 } else if a == "--max-body-bytes" && i + 1u64 < args.len() {
                     max_body = std.num.parse_u64(args[i + 1u64]) catch { _ => max_body }
                     i += 2u64
+                } else if a == "--allow-local-webhooks" {
+                    allow_local_webhooks = true
+                    i += 1u64
+                } else if a == "--postgres-url" && i + 1u64 < args.len() {
+                    postgres_url = args[i + 1u64].clone()
+                    i += 2u64
                 } else {
                     i += 1u64
                 }
@@ -62,6 +70,51 @@ pub fn main() -> u8 {
                 admin_token: admin_token,
                 max_body_bytes: max_body,
                 rate_limit_rps: rps,
+                allow_local_webhooks: allow_local_webhooks,
+                postgres_url: postgres_url,
+            }
+            return run_server(cfg)
+        }
+        if cmd == "demo" {
+            let port = 8080u16
+            let data_dir = "/tmp/bloodgauge_demo"
+            let events = 300_000u64
+            let no_serve = false
+            let i = 1u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--port" && i + 1u64 < args.len() {
+                    port = (std.num.parse_u64(args[i + 1u64]) catch { _ => 8080u64 }).to_u16()
+                    i += 2u64
+                } else if (a == "--data" || a == "--db") && i + 1u64 < args.len() {
+                    data_dir = args[i + 1u64].clone()
+                    i += 2u64
+                } else if a == "--events" && i + 1u64 < args.len() {
+                    events = std.num.parse_u64(args[i + 1u64]) catch { _ => 300_000u64 }
+                    i += 2u64
+                } else if a == "--no-serve" {
+                    no_serve = true
+                    i += 1u64
+                } else {
+                    i += 1u64
+                }
+            }
+            let t0 = std.sys.Clock.wall().ns / 1_000_000i64
+            let _ = bloodgauge.bench.run_benchmark(data_dir, events, 20_000u64, 42u64) catch {
+                _ => { std.sys.Stdio.eprintln("bloodgauge demo seed failed"); return 1u8 }
+            }
+            let t1 = std.sys.Clock.wall().ns / 1_000_000i64
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("bloodgauge demo seeded ${events} events into ${data_dir} in ${t1 - t0} ms\n").view_of())
+            if no_serve { return 0u8 }
+            let cfg = ServerConfig {
+                host: "127.0.0.1",
+                port: port,
+                data_dir: data_dir,
+                admin_token: "",
+                max_body_bytes: 4194304u64,
+                rate_limit_rps: 50000u64,
+                allow_local_webhooks: false,
+                postgres_url: "",
             }
             return run_server(cfg)
         }

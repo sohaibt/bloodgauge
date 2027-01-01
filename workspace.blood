@@ -4,6 +4,7 @@ Workspace {
         "pkg/columnar", "pkg/auth", "pkg/insights", "pkg/hogql",
         "pkg/audit", "pkg/flags", "pkg/experiments", "pkg/surveys",
         "pkg/replays", "pkg/heatmaps", "pkg/sourcemap", "pkg/errors", "pkg/ai",
+        "pkg/alerts", "pkg/postgres",
         "pkg/core", "pkg/mcp", "pkg/bench", "app"
     ]
     grants: [

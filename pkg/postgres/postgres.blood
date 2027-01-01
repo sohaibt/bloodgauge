@@ -1,0 +1,222 @@
+namespace bloodgauge.postgres
+
+@derive(std.Json)
+pub struct PgConfig {
+    pub host: str
+    pub port: u16
+    pub user: str
+    pub password: str
+    pub database: str
+}
+
+@derive(std.Json)
+pub struct PgCheckpoint {
+    pub last_synced_seq: u64
+    pub last_synced_ms: i64
+    pub total_rows_synced: u64
+    pub last_error: str
+}
+
+@derive(std.Json)
+pub struct PgStatus {
+    pub enabled: bool
+    pub url_redacted: str
+    pub last_synced_seq: u64
+    pub last_synced_ms: i64
+    pub total_rows_synced: u64
+    pub last_error: str
+}
+
+/// Parse postgres://user:pass@host:port/db URL.
+pub fn parse_url(raw: str) -> Option<PgConfig> {
+    let u = raw.trim()
+    let rest = if u.starts_with("postgres://") {
+        u[11..u.len()].clone()
+    } else if u.starts_with("postgresql://") {
+        u[13..u.len()].clone()
+    } else {
+        return .None
+    }
+    let at = rest.find("@") catch { _ => return .None }
+    let creds = rest[0..at].clone()
+    let hp_db = rest[(at + 1u64)..rest.len()].clone()
+    let c_col = creds.find(":") catch { _ => creds.len() }
+    let user = creds[0..c_col].clone()
+    let pass = if c_col < creds.len() { creds[(c_col + 1u64)..creds.len()].clone() } else { "" }
+    let slash = hp_db.find("/") catch { _ => hp_db.len() }
+    let hp = hp_db[0..slash].clone()
+    let db = if slash < hp_db.len() { hp_db[(slash + 1u64)..hp_db.len()].clone() } else { user.clone() }
+    let q_idx = db.find("?") catch { _ => db.len() }
+    let db_clean = db[0..q_idx].clone()
+    let p_col = hp.find(":") catch { _ => hp.len() }
+    let host = hp[0..p_col].clone()
+    let port = if p_col < hp.len() {
+        let pn = std.num.parse_u64(hp[(p_col + 1u64)..hp.len()]) catch { _ => return .None }
+        if pn == 0u64 || pn > 65535u64 { return .None }
+        pn.to_u16()
+    } else {
+        5432u16
+    }
+    if host.is_empty() || user.is_empty() { return .None }
+    .Some(PgConfig { host: host, port: port, user: user, password: pass, database: db_clean })
+}
+
+/// Redact password completely before returning status over HTTP.
+pub fn redact_url(raw: str) -> str {
+    if raw.trim().is_empty() { return "" }
+    match parse_url(raw) {
+        .Some(c) => "postgres://${c.user}:***@${c.host}:${c.port}/${c.database}",
+        .None => "postgres://***",
+    }
+}
+
+pub fn load_checkpoint(store_root: str) -> PgCheckpoint needs { std.sys.Fs } {
+    let path = std.path.join(store_root, "pg_checkpoint.json")
+    if !(std.sys.Fs.exists(path) catch { _ => false }) {
+        return PgCheckpoint { last_synced_seq: 0u64, last_synced_ms: 0i64, total_rows_synced: 0u64, last_error: "" }
+    }
+    let txt = std.sys.Fs.read_text(path) catch { _ => return PgCheckpoint { last_synced_seq: 0u64, last_synced_ms: 0i64, total_rows_synced: 0u64, last_error: "" } }
+    std.json.decode<PgCheckpoint>(txt) catch { _ => PgCheckpoint { last_synced_seq: 0u64, last_synced_ms: 0i64, total_rows_synced: 0u64, last_error: "" } }
+}
+
+pub fn save_checkpoint(store_root: str, cp: PgCheckpoint) needs { std.sys.Fs } {
+    let path = std.path.join(store_root, "pg_checkpoint.json")
+    let tmp = "${path}.tmp"
+    let _ = std.sys.Fs.remove(tmp) catch { _ => () }
+    if (try std.sys.Fs.open(tmp, std.sys.OpenHow.ReadWriteCreate)) is .Ok(fd) {
+        let _ = std.sys.Fs.write_at(fd, 0u64, std.bytes.of_str(std.json.encode(cp)).view_of()) catch { _ => 0u64 }
+        let _ = std.sys.Fs.sync(fd, std.os.SyncMode.Ordered) catch { _ => () }
+        let _ = try std.sys.Fs.close(move fd)
+        let _ = std.sys.Fs.rename(tmp, path) catch { _ => () }
+    }
+}
+
+priv fn parse_ipv4_u32(host: str) -> u32 {
+    let h = host.trim()
+    if h == "localhost" || h == "127.0.0.1" { return 0x7F000001u32 }
+    let parts = h.split(".")
+    if parts.len() != 4u64 { return 0u32 }
+    let a = std.num.parse_u64(parts[0]) catch { _ => return 0u32 }
+    let b = std.num.parse_u64(parts[1]) catch { _ => return 0u32 }
+    let c = std.num.parse_u64(parts[2]) catch { _ => return 0u32 }
+    let d = std.num.parse_u64(parts[3]) catch { _ => return 0u32 }
+    if a > 255u64 || b > 255u64 || c > 255u64 || d > 255u64 { return 0u32 }
+    ((a << 24u64) | (b << 16u64) | (c << 8u64) | d).to_u32()
+}
+
+priv fn push_u32_be(mut buf: std.bytes.Bytes, v: u32) {
+    buf.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    buf.push_byte((v & 0xFFu32).to_u8())
+}
+
+priv fn sql_escape(s: str) -> str {
+    s.replace("'", "''")
+}
+
+/// Send a simple query over an open PostgreSQL v3 wire-protocol socket.
+priv fn pg_simple_query(fd: std.os.Fd, sql: str) -> bool needs { std.sys.Net } {
+    let body = std.bytes.Bytes.new()
+    body.push_byte(81u8) // 'Q'
+    let len = (sql.len() + 5u64).to_u32()
+    push_u32_be(mut body, len)
+    body.push_str(sql)
+    body.push_byte(0u8)
+    let _ = std.sys.Net.send(fd, body.view_of()) catch { _ => return false }
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let n = std.sys.Net.recv_upto(fd, mut rx, 4096u64) catch { _ => return false }
+    if n == 0u64 { return false }
+    let v = rx.view_of()
+    // Reject if server returned ErrorResponse ('E')
+    !(v.len > 0u64 && v[0] == 69u8)
+}
+
+/// Sync a batch of events to Postgres via pure-Blood PGv3 wire protocol, updating fsynced checkpoint.
+pub fn sync_batch(
+    pg_url: str,
+    store_root: str,
+    project_id: str,
+    events: [bloodgauge.columnar.RawEvent],
+    new_max_seq: u64,
+    now_ms: i64,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Net } {
+    if pg_url.trim().is_empty() || events.len == 0u64 { return (true, "") }
+    let .Some(cfg) = parse_url(pg_url) else {
+        return (false, "invalid postgres url")
+    }
+    let ip = parse_ipv4_u32(cfg.host)
+    if ip == 0u32 { return (false, "unresolvable postgres host") }
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), cfg.port)
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 })) catch {
+        e => {
+            let cp = load_checkpoint(store_root)
+            cp.last_error = "connect failed: ${e}"
+            save_checkpoint(store_root, cp)
+            return (false, cp.last_error)
+        }
+    }
+    // Build StartupMessage (protocol 3.0 = 196608)
+    let params = std.bytes.Bytes.new()
+    params.push_str("user"); params.push_byte(0u8); params.push_str(cfg.user); params.push_byte(0u8)
+    params.push_str("database"); params.push_byte(0u8); params.push_str(cfg.database); params.push_byte(0u8)
+    params.push_byte(0u8)
+    let startup = std.bytes.Bytes.new()
+    push_u32_be(mut startup, (params.len() + 8u64).to_u32())
+    push_u32_be(mut startup, 196608u32)
+    startup.push_bytes(params.view_of())
+    let _ = std.sys.Net.send(fd, startup.view_of()) catch { _ => { let _ = try std.sys.Net.close(move fd); return (false, "startup send failed") } }
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let _ = std.sys.Net.recv_upto(fd, mut rx, 4096u64) catch { _ => 0u64 }
+    let rv = rx.view_of()
+    // If server asks for cleartext password (AuthenticationCleartextPassword = type 3)
+    if rv.len >= 9u64 && rv[0] == 82u8 && rv[8] == 3u8 {
+        let pw = std.bytes.Bytes.new()
+        pw.push_byte(112u8) // 'p'
+        push_u32_be(mut pw, (cfg.password.len() + 5u64).to_u32())
+        pw.push_str(cfg.password)
+        pw.push_byte(0u8)
+        let _ = std.sys.Net.send(fd, pw.view_of()) catch { _ => { let _ = try std.sys.Net.close(move fd); return (false, "auth send failed") } }
+        rx.clear()
+        let _ = std.sys.Net.recv_upto(fd, mut rx, 4096u64) catch { _ => 0u64 }
+    }
+    let ddl = "CREATE TABLE IF NOT EXISTS bloodgauge_events (project_id TEXT NOT NULL, event_uuid TEXT NOT NULL, event_name TEXT NOT NULL, distinct_id TEXT NOT NULL, ts_ms BIGINT NOT NULL, props_json TEXT NOT NULL, PRIMARY KEY (project_id, event_uuid));"
+    let _ = pg_simple_query(fd, ddl)
+    let pid_esc = sql_escape(project_id)
+    let ok_all = true
+    for i in 0..events.len {
+        let e = events[i]
+        let stmt = "INSERT INTO bloodgauge_events (project_id, event_uuid, event_name, distinct_id, ts_ms, props_json) VALUES ('${pid_esc}','${sql_escape(e.event_uuid)}','${sql_escape(e.event_name)}','${sql_escape(e.distinct_id)}',${e.ts_ms},'${sql_escape(e.props_json)}') ON CONFLICT (project_id, event_uuid) DO NOTHING;"
+        if !pg_simple_query(fd, stmt) { ok_all = false }
+    }
+    // Terminate ('X')
+    let term = std.bytes.Bytes.new()
+    term.push_byte(88u8)
+    push_u32_be(mut term, 4u32)
+    let _ = std.sys.Net.send(fd, term.view_of()) catch { _ => () }
+    let _ = try std.sys.Net.close(move fd)
+
+    let cp = load_checkpoint(store_root)
+    if ok_all {
+        if new_max_seq > cp.last_synced_seq { cp.last_synced_seq = new_max_seq }
+        cp.last_synced_ms = now_ms
+        cp.total_rows_synced += events.len
+        cp.last_error = ""
+    } else {
+        cp.last_error = "one or more inserts rejected"
+    }
+    save_checkpoint(store_root, cp)
+    (ok_all, cp.last_error)
+}
+
+pub fn get_status(pg_url: str, store_root: str) -> PgStatus needs { std.sys.Fs } {
+    let cp = load_checkpoint(store_root)
+    PgStatus {
+        enabled: !pg_url.trim().is_empty(),
+        url_redacted: redact_url(pg_url),
+        last_synced_seq: cp.last_synced_seq,
+        last_synced_ms: cp.last_synced_ms,
+        total_rows_synced: cp.total_rows_synced,
+        last_error: cp.last_error,
+    }
+}

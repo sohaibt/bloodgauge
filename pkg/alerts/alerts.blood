@@ -1,0 +1,298 @@
+namespace bloodgauge.alerts
+
+@derive(Eq)
+pub enum AlertError {
+    BadInput { msg: str }
+    Io { msg: str }
+    NotFound { msg: str }
+}
+
+@derive(std.Json)
+pub struct AlertRule {
+    pub id: str
+    pub name: str
+    pub rule_type: str
+    pub event_name: str
+    pub threshold: f64
+    pub webhook_url: str
+    pub cooldown_seconds: u64
+    pub enabled: bool
+    pub last_fired_ms: i64
+    pub created_at_ms: i64
+}
+
+@derive(std.Json)
+pub struct AlertDelivery {
+    pub rule_id: str
+    pub rule_name: str
+    pub ts_ms: i64
+    pub value: f64
+    pub status_code: u16
+    pub ok: bool
+    pub message: str
+}
+
+pub fn is_valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128u64 { return false }
+    if id.starts_with(".") || id.contains("..") { return false }
+    let raw = std.bytes.of_str(id)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_valid_rule_type(t: str) -> bool {
+    match t.lower() {
+        "new_error_issue" | "error_spike" | "funnel_drop" | "ai_daily_spend" | "event_threshold" => true,
+        _ => false,
+    }
+}
+
+/// Extract host, port, and path from an http:// URL.
+pub fn parse_http_url(url: str) -> Option<(str, u16, str)> {
+    let u = url.trim()
+    if !u.starts_with("http://") { return .None }
+    let rest = u[7..u.len()].clone()
+    let slash = rest.find("/") catch { _ => rest.len() }
+    let authority = rest[0..slash].clone()
+    let path = if slash < rest.len() { rest[slash..rest.len()].clone() } else { "/" }
+    if authority.is_empty() { return .None }
+    let colon = authority.find(":") catch { _ => authority.len() }
+    let host = authority[0..colon].clone()
+    let port = if colon < authority.len() {
+        let ps = authority[(colon + 1u64)..authority.len()].clone()
+        let pn = std.num.parse_u64(ps) catch { _ => return .None }
+        if pn == 0u64 || pn > 65535u64 { return .None }
+        pn.to_u16()
+    } else {
+        80u16
+    }
+    .Some((host, port, path))
+}
+
+/// SSRF guard: always rejects cloud metadata/link-local (169.254.*); rejects loopback unless allow_local is true.
+pub fn is_url_safe(url: str, allow_local: bool) -> bool {
+    let u = url.trim().lower()
+    if !u.starts_with("http://") && !u.starts_with("https://") { return false }
+    let after = if u.starts_with("https://") { u[8..u.len()].clone() } else { u[7..u.len()].clone() }
+    let slash = after.find("/") catch { _ => after.len() }
+    let auth = after[0..slash].clone()
+    let colon = auth.find(":") catch { _ => auth.len() }
+    let host = auth[0..colon].clone()
+    if host.is_empty() { return false }
+    if host.starts_with("169.254.") || host == "metadata.google.internal" || host == "metadata" {
+        return false
+    }
+    if host == "127.0.0.1" || host == "localhost" || host == "0.0.0.0" || host == "[::1]" || host.starts_with("127.") {
+        return allow_local
+    }
+    true
+}
+
+pub fn parse_and_validate_rule(raw_json: str, allow_local: bool, now_ms: i64, sip_key: std.crypto.SipKey) -> AlertRule fails { AlertError } {
+    let m = bloodgauge.core.parse_json_object_raw(raw_json, sip_key) catch {
+        bloodgauge.core.GaugeError.BadInput { msg } => fail AlertError.BadInput { msg: msg },
+        _ => fail AlertError.BadInput { msg: "invalid alert JSON" },
+    }
+    let allowed: Vec<str> = ["id", "name", "rule_type", "event_name", "threshold", "webhook_url", "cooldown_seconds", "enabled"]
+    let bad = ""
+    let _ = m.for_each { k, _v => if !allowed.contains(k) { bad = k.clone() } }
+    if !bad.is_empty() { fail AlertError.BadInput { msg: "unknown alert field: ${bad}" } }
+    let id = bloodgauge.core.raw_map_str(m, "id")
+    if !is_valid_id(id) { fail AlertError.BadInput { msg: "invalid alert id" } }
+    let rtype = bloodgauge.core.raw_map_str(m, "rule_type").lower()
+    if !is_valid_rule_type(rtype) { fail AlertError.BadInput { msg: "invalid rule_type" } }
+    let wh = bloodgauge.core.raw_map_str(m, "webhook_url")
+    if !is_url_safe(wh, allow_local) {
+        fail AlertError.BadInput { msg: "webhook_url blocked by SSRF policy" }
+    }
+    let thresh = match m.get_cloned_str("threshold") {
+        .Some(v) => std.num.parse_f64(v.trim()) catch { _ => fail AlertError.BadInput { msg: "invalid threshold" } },
+        .None => 1.0,
+    }
+    let cd = match m.get_cloned_str("cooldown_seconds") {
+        .Some(v) => std.num.parse_u64(v.trim()) catch { _ => fail AlertError.BadInput { msg: "invalid cooldown_seconds" } },
+        .None => 300u64,
+    }
+    let enabled = match m.get_cloned_str("enabled") {
+        .Some(v) => {
+            let s = v.trim()
+            if s == "true" { true } else if s == "false" { false }
+            else { fail AlertError.BadInput { msg: "enabled must be a JSON boolean" } }
+        },
+        .None => true,
+    }
+    let name = bloodgauge.core.raw_map_str(m, "name")
+    AlertRule {
+        id: id,
+        name: if name.is_empty() { id.clone() } else { name },
+        rule_type: rtype,
+        event_name: bloodgauge.core.raw_map_str(m, "event_name"),
+        threshold: thresh,
+        webhook_url: wh,
+        cooldown_seconds: cd,
+        enabled: enabled,
+        last_fired_ms: 0i64,
+        created_at_ms: now_ms,
+    }
+}
+
+priv fn atomic_write_text(path: str, data: str) needs { std.sys.Fs } fails { AlertError } {
+    let tmp = "${path}.tmp"
+    let _ = std.sys.Fs.remove(tmp) catch { _ => () }
+    let fd = std.sys.Fs.open(tmp, std.sys.OpenHow.ReadWriteCreate) catch { e => fail AlertError.Io { msg: "${e}" } }
+    let _ = std.sys.Fs.write_at(fd, 0u64, std.bytes.of_str(data).view_of()) catch { e => { let _ = try std.sys.Fs.close(move fd); fail AlertError.Io { msg: "${e}" } } }
+    let _ = std.sys.Fs.sync(fd, std.os.SyncMode.Ordered) catch { _ => () }
+    let _ = try std.sys.Fs.close(move fd)
+    std.sys.Fs.rename(tmp, path) catch { e => fail AlertError.Io { msg: "${e}" } }
+}
+
+pub fn load_rules(store_root: str) -> Vec<AlertRule> needs { std.sys.Fs } {
+    let path = std.path.join(store_root, "alerts.json")
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { return [] }
+    let txt = std.sys.Fs.read_text(path) catch { _ => return [] }
+    std.json.decode<Vec<AlertRule>>(txt) catch { _ => [] }
+}
+
+pub fn save_rules(store_root: str, rules: Vec<AlertRule>) needs { std.sys.Fs } fails { AlertError } {
+    atomic_write_text(std.path.join(store_root, "alerts.json"), std.json.encode(rules))?
+}
+
+pub fn load_deliveries(store_root: str) -> Vec<AlertDelivery> needs { std.sys.Fs } {
+    let path = std.path.join(store_root, "alert_deliveries.json")
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { return [] }
+    let txt = std.sys.Fs.read_text(path) catch { _ => return [] }
+    std.json.decode<Vec<AlertDelivery>>(txt) catch { _ => [] }
+}
+
+pub fn save_deliveries(store_root: str, items: Vec<AlertDelivery>) needs { std.sys.Fs } {
+    let _ = atomic_write_text(std.path.join(store_root, "alert_deliveries.json"), std.json.encode(items)) catch { _ => () }
+}
+
+priv fn parse_ipv4_u32(host: str) -> u32 {
+    let h = host.trim()
+    if h == "localhost" || h == "127.0.0.1" { return 0x7F000001u32 }
+    let parts = h.split(".")
+    if parts.len() != 4u64 { return 0u32 }
+    let a = std.num.parse_u64(parts[0]) catch { _ => return 0u32 }
+    let b = std.num.parse_u64(parts[1]) catch { _ => return 0u32 }
+    let c = std.num.parse_u64(parts[2]) catch { _ => return 0u32 }
+    let d = std.num.parse_u64(parts[3]) catch { _ => return 0u32 }
+    if a > 255u64 || b > 255u64 || c > 255u64 || d > 255u64 { return 0u32 }
+    ((a << 24u64) | (b << 16u64) | (c << 8u64) | d).to_u32()
+}
+
+/// Send an HTTP POST webhook JSON payload over raw TCP (`std.sys.Net`).
+pub fn deliver_webhook(url: str, payload_json: str, allow_local: bool) -> (bool, u16, str) needs { std.sys.Net } {
+    if !is_url_safe(url, allow_local) {
+        return (false, 0u16, "blocked by SSRF policy")
+    }
+    let .Some((host, port, path)) = parse_http_url(url) else {
+        return (false, 0u16, "only http:// webhook delivery supported in pure Blood")
+    }
+    let ip = parse_ipv4_u32(host)
+    if ip == 0u32 {
+        return (false, 0u16, "unresolvable host (use IPv4 or localhost)")
+    }
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), port)
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 })) catch {
+        e => return (false, 0u16, "connect failed: ${e}")
+    }
+    let body_len = payload_json.len()
+    let req = "POST ${path} HTTP/1.1\r\nHost: ${host}:${port}\r\nContent-Type: application/json\r\nContent-Length: ${body_len}\r\nConnection: close\r\n\r\n${payload_json}"
+    let _ = std.sys.Net.send(fd, std.bytes.of_str(req).view_of()) catch {
+        e => { let _ = try std.sys.Net.close(move fd); return (false, 0u16, "send failed: ${e}") }
+    }
+    let rx = std.bytes.Bytes.with_capacity(1024u64)
+    let _ = std.sys.Net.recv_upto(fd, mut rx, 1024u64) catch { _ => 0u64 }
+    let _ = try std.sys.Net.close(move fd)
+    let resp_str = rx.to_str() catch { _ => "" }
+    let code = 0u16
+    if resp_str.starts_with("HTTP/1.") && resp_str.len() >= 12u64 {
+        code = (std.num.parse_u64(resp_str[9..12]) catch { _ => 0u64 }).to_u16()
+    }
+    let ok = code >= 200u16 && code < 300u16
+    (ok, code, if ok { "delivered" } else { "HTTP ${code}" })
+}
+
+priv fn count_event_hits(store: bloodgauge.columnar.ProjectStore, target_event: str) -> f64 needs { std.sys.Fs } {
+    let total = 0u64
+    let has_tombs = !store.people.tombstoned.is_empty()
+    let has_merges = store.people.has_merges
+    for p in store.parts {
+        let evs = bloodgauge.columnar.read_part_all_mem_rows(p.path) catch { _ => continue }
+        for e in evs {
+            if !target_event.is_empty() && e.event_name != target_event { continue }
+            let pid = if has_merges { store.people.canonical_readonly(e.person_id) } else { e.person_id }
+            if has_tombs && store.people.is_tombstoned(pid) { continue }
+            total += 1u64
+        }
+    }
+    for e in store.mem_rows {
+        if !target_event.is_empty() && e.event_name != target_event { continue }
+        let pid = if has_merges { store.people.canonical_readonly(e.person_id) } else { e.person_id }
+        if has_tombs && store.people.is_tombstoned(pid) { continue }
+        total += 1u64
+    }
+    total.to_f64()
+}
+
+/// Evaluate all enabled alert rules, enforce cooldown dedup, deliver webhooks, and persist history.
+pub fn evaluate_all(
+    store: bloodgauge.columnar.ProjectStore,
+    allow_local: bool,
+    now_ms: i64,
+) -> Vec<AlertDelivery> needs { std.sys.Fs, std.sys.Net } {
+    let rules = load_rules(store.root_dir)
+    if rules.is_empty() { return [] }
+    let deliveries = load_deliveries(store.root_dir)
+    let fired = Vec.new<AlertDelivery>()
+    let dirty = false
+    for i in 0..rules.len() {
+        let r = rules[i].clone()
+        if !r.enabled { continue }
+        let cd_ms = r.cooldown_seconds.to_i64() * 1000i64
+        if r.last_fired_ms > 0i64 && (now_ms - r.last_fired_ms) < cd_ms {
+            continue
+        }
+        let val = match r.rule_type {
+            "new_error_issue" => bloodgauge.errors.load_issues(store.root_dir).len().to_f64(),
+            "error_spike" => {
+                let issues = bloodgauge.errors.load_issues(store.root_dir)
+                let occ = 0u64
+                for iss in issues { occ += iss.occurrences }
+                occ.to_f64()
+            },
+            "ai_daily_spend" => bloodgauge.ai.get_overview(store).total_cost_usd,
+            "event_threshold" => count_event_hits(store, r.event_name),
+            "funnel_drop" => count_event_hits(store, r.event_name),
+            _ => 0.0,
+        }
+        let trigger = if r.rule_type == "funnel_drop" { val < r.threshold } else { val >= r.threshold }
+        if !trigger { continue }
+        let payload = "{\"alert_id\":\"${r.id}\",\"rule\":\"${r.name}\",\"type\":\"${r.rule_type}\",\"value\":${val},\"threshold\":${r.threshold},\"ts_ms\":${now_ms}}"
+        let (ok, code, msg) = deliver_webhook(r.webhook_url, payload, allow_local)
+        let d = AlertDelivery {
+            rule_id: r.id.clone(),
+            rule_name: r.name.clone(),
+            ts_ms: now_ms,
+            value: val,
+            status_code: code,
+            ok: ok,
+            message: msg,
+        }
+        r.last_fired_ms = now_ms
+        rules[i] = r
+        dirty = true
+        deliveries.push(d.clone())
+        fired.push(d)
+    }
+    if dirty {
+        let _ = save_rules(store.root_dir, rules) catch { _ => () }
+        save_deliveries(store.root_dir, deliveries)
+    }
+    fired
+}

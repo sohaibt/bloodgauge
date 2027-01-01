@@ -1,0 +1,9 @@
+Package {
+    name: "bloodgauge.postgres"
+    version: "0.2.0"
+    caps: [.Fs, .Clock, .Random, .Env, .Stdio, .Net]
+    test_caps: [.Fs, .Clock, .Random, .Env, .Stdio, .Net]
+    deps: [
+        Dep { name: "bloodgauge.columnar", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+    ]
+}

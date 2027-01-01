@@ -1,0 +1,20 @@
+namespace bloodgauge.alerts
+
+test "alerts: SSRF blocks metadata and respects allow_local" {
+    assert(!is_url_safe("http://169.254.169.254/latest/meta-data/", false))
+    assert(!is_url_safe("http://169.254.169.254/latest/meta-data/", true))
+    assert(!is_url_safe("http://metadata.google.internal/", true))
+    assert(!is_url_safe("http://127.0.0.1:9999/hook", false))
+    assert(is_url_safe("http://127.0.0.1:9999/hook", true))
+    assert(is_url_safe("https://hooks.slack.com/services/T0/B0/X", false))
+}
+
+test "alerts: strict JSON validation rejects unknown fields and bad bool" {
+    let sip = std.crypto.SipKey.from_bytes([3u8; 16])
+    let bad = try parse_and_validate_rule("{\"id\":\"a1\",\"rule_type\":\"event_threshold\",\"webhook_url\":\"https://example.com/h\",\"extra\":1}", false, 1000i64, sip)
+    assert(bad is .Err(_))
+    let bad2 = try parse_and_validate_rule("{\"id\":\"a1\",\"rule_type\":\"event_threshold\",\"webhook_url\":\"https://example.com/h\",\"enabled\":\"yes\"}", false, 1000i64, sip)
+    assert(bad2 is .Err(_))
+    let ok = try parse_and_validate_rule("{\"id\":\"a1\",\"rule_type\":\"event_threshold\",\"webhook_url\":\"https://example.com/h\",\"threshold\":5,\"cooldown_seconds\":60}", false, 1000i64, sip)
+    assert(ok is .Ok(_))
+}

@@ -498,7 +498,7 @@ pub fn to_posthog_local_eval_json(flags: [FlagDef]) -> str {
         std.json.push_str_with(mut out, f.key, std.json.PutStrOptions {})
         out.push_str(",\"key\":")
         std.json.push_str_with(mut out, f.key, std.json.PutStrOptions {})
-        out.push_str(",\"active\":${if f.active { "true" } else { "false" }}")
+        out.push_str(",\"active\":${if f.active { "true" } else { "false" }},\"deleted\":false")
         out.push_str(",\"ensure_experience_continuity\":${if (f.ensure_experience_continuity ?? false) { "true" } else { "false" }}")
         out.push_str(",\"filters\":{\"groups\":[{\"properties\":[")
         for j in 0..f.filters.len() {
@@ -508,11 +508,11 @@ pub fn to_posthog_local_eval_json(flags: [FlagDef]) -> str {
             std.json.push_str_with(mut out, fl.key, std.json.PutStrOptions {})
             out.push_str(",\"type\":\"person\",\"operator\":")
             std.json.push_str_with(mut out, fl.op, std.json.PutStrOptions {})
-            out.push_str(",\"value\":")
+            out.push_str(",\"value\":[")
             std.json.push_str_with(mut out, fl.value, std.json.PutStrOptions {})
-            out.push_byte(125u8)
+            out.push_str("]}")
         }
-        out.push_str("],\"rollout_percentage\":${f.rollout_percentage}}]")
+        out.push_str("],\"rollout_percentage\":${f.rollout_percentage}}],\"payloads\":{}")
         if !f.variants.is_empty() {
             out.push_str(",\"multivariate\":{\"variants\":[")
             for k in 0..f.variants.len() {

@@ -1,0 +1,85 @@
+namespace bloodgauge
+
+/// Dispatch Milestone 4 project-scoped routes: Alerts, Postgres status, and Live SSE stream.
+pub fn dispatch_project_m4(
+    data_dir: str,
+    pg_url: str,
+    allow_local_webhooks: bool,
+    st: bloodgauge.columnar.ProjectStore,
+    proj_id: str,
+    sub: str,
+    method: http.Method,
+    body_bytes: [u8],
+    actor: str,
+    tnow: i64,
+    sip_key: std.crypto.SipKey,
+) -> Option<http.Response> needs { std.sys.Fs, std.sys.Net } {
+    // Alerts CRUD + evaluate + deliveries
+    if method == http.Method.Get && (sub == "/alerts" || sub == "/alerts/") {
+        let rules = bloodgauge.alerts.load_rules(st.root_dir)
+        return .Some(json_resp(200u16, std.json.encode(rules), false))
+    }
+    if method == http.Method.Get && (sub == "/alerts/deliveries" || sub == "/alerts/deliveries/") {
+        let items = bloodgauge.alerts.load_deliveries(st.root_dir)
+        return .Some(json_resp(200u16, std.json.encode(items), false))
+    }
+    if method == http.Method.Post && (sub == "/alerts/evaluate" || sub == "/alerts/evaluate/") {
+        let fired = bloodgauge.alerts.evaluate_all(st, allow_local_webhooks, tnow)
+        return .Some(json_resp(200u16, std.json.encode(fired), false))
+    }
+    if method == http.Method.Post && (sub == "/alerts" || sub == "/alerts/") {
+        let txt = std.text.from_utf8_slice(body_bytes) catch { _ => return .Some(err_json(400u16, "invalid UTF-8", false)) }
+        let rule = bloodgauge.alerts.parse_and_validate_rule(txt, allow_local_webhooks, tnow, sip_key) catch {
+            bloodgauge.alerts.AlertError.BadInput { msg } => return .Some(err_json(400u16, msg, false)),
+            _ => return .Some(err_json(400u16, "invalid alert rule", false)),
+        }
+        let rules = bloodgauge.alerts.load_rules(st.root_dir)
+        let rep = false
+        for i in 0..rules.len() {
+            if rules[i].id == rule.id { rules[i] = rule.clone(); rep = true; break }
+        }
+        if !rep { rules.push(rule.clone()) }
+        let _ = bloodgauge.alerts.save_rules(st.root_dir, rules) catch { _ => return .Some(err_json(500u16, "alert save error", false)) }
+        bloodgauge.audit.record(data_dir, proj_id, actor, if rep { "update" } else { "create" }, "alert", rule.id, "type=${rule.rule_type}", tnow)
+        return .Some(json_resp(200u16, std.json.encode(rule), false))
+    }
+    if method == http.Method.Delete && sub.starts_with("/alerts/") {
+        let raw_id = sub[8..sub.len()].trim()
+        let aid = if raw_id.ends_with("/") { raw_id[0..(raw_id.len() - 1u64)].clone() } else { raw_id.clone() }
+        let rules = bloodgauge.alerts.load_rules(st.root_dir)
+        let next = Vec.new<bloodgauge.alerts.AlertRule>()
+        let deleted = false
+        for r in rules { if r.id == aid { deleted = true } else { next.push(r.clone()) } }
+        let _ = bloodgauge.alerts.save_rules(st.root_dir, next) catch { _ => return .Some(err_json(500u16, "alert delete error", false)) }
+        if deleted { bloodgauge.audit.record(data_dir, proj_id, actor, "delete", "alert", aid, "deleted alert", tnow) }
+        return .Some(json_resp(200u16, "{\"deleted\":${if deleted { "true" } else { "false" }}}", false))
+    }
+
+    // Postgres replica status (password strictly redacted)
+    if method == http.Method.Get && (sub == "/postgres/status" || sub == "/postgres/status/") {
+        let st_pg = bloodgauge.postgres.get_status(pg_url, st.root_dir)
+        return .Some(json_resp(200u16, std.json.encode(st_pg), false))
+    }
+
+    // Live SSE event stream snapshot (text/event-stream)
+    if method == http.Method.Get && (sub == "/stream" || sub == "/stream/") {
+        let rows = st.query_recent_events("", 0u64, 25u64) catch { _ => [] }
+        let out = std.bytes.Bytes.new()
+        out.push_str(": bloodgauge live stream\n\n")
+        for r in rows {
+            out.push_str("event: metric\n")
+            out.push_str("data: ")
+            out.push_str(std.json.encode(r))
+            out.push_str("\n\n")
+        }
+        out.push_str(": heartbeat ${tnow}\n\n")
+        let body = out.to_str() catch { _ => ": heartbeat\n\n" }
+        let resp = json_resp(200u16, body, false)
+            .with_header("Content-Type", "text/event-stream")
+            .with_header("Cache-Control", "no-cache")
+            .with_header("X-Accel-Buffering", "no")
+        return .Some(resp)
+    }
+
+    .None
+}
