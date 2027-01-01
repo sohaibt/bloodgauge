@@ -1,0 +1,7 @@
+Package {
+    name: "bloodgauge.auth"
+    version: "0.2.0"
+    caps: [.Fs, .Clock, .Random, .Env, .Stdio]
+    test_caps: [.Fs, .Clock, .Random, .Env, .Stdio]
+    deps: []
+}

@@ -1,0 +1,456 @@
+namespace bloodgauge.columnar
+
+/// Bounded ring buffer of recent event_uuids using SipHash-protected SecureMap (>= 250k).
+pub struct DedupRing {
+    pub cap: u64
+    pub ring: Vec<str>
+    pub head: u64
+    pub filled: bool
+    pub set: std.SecureMap<str, u8>
+}
+
+pub fn DedupRing.new(cap: u64, sip_key: std.crypto.SipKey) -> DedupRing {
+    let real_cap = if cap == 0u64 { 250_000u64 } else { cap }
+    DedupRing {
+        cap: real_cap,
+        ring: Vec.with_capacity<str>(if real_cap > 4096u64 { 4096u64 } else { real_cap }),
+        head: 0u64,
+        filled: false,
+        set: std.SecureMap.with_key<str, u8>(sip_key),
+    }
+}
+
+pub fn DedupRing.contains(d: DedupRing, uuid: str) -> bool {
+    d.set.contains_str(uuid)
+}
+
+/// Insert a UUID into the ring, evicting the oldest UUID once capacity is reached.
+pub fn DedupRing.insert(mut d: DedupRing, uuid: str) -> bool {
+    if d.set.contains_str(uuid) {
+        return false
+    }
+    let owned = uuid.clone()
+    d.set.insert(owned.clone(), 1u8)
+    if d.ring.len() < d.cap {
+        d.ring.push(owned)
+        if d.ring.len() == d.cap {
+            d.filled = true
+            d.head = 0u64
+        }
+    } else {
+        let old = d.ring[d.head].clone()
+        let _ = d.set.remove(old)
+        d.ring[d.head] = owned
+        d.head = (d.head + 1u64) % d.cap
+    }
+    true
+}
+
+/// Per-project columnar storage engine managing WAL, immutable partitions, people, tombstones, and dedup.
+pub struct ProjectStore {
+    pub project_id: str
+    pub root_dir: str
+    pub logs_dir: str
+    pub parts_dir: str
+    pub cfg: StoreConfig
+    pub sip_key: std.crypto.SipKey
+    pub wal: WalWriter
+    pub people: PeopleStore
+    pub dedup: DedupRing
+    pub mem_rows: Vec<MemRow>
+    pub parts: Vec<PartMeta>
+    pub next_part_id: u64
+    pub next_seq_id: i64
+    pub last_part_flush_ms: i64
+    pub total_accepted: u64
+    pub total_deduped: u64
+}
+
+/// Open (or initialize) a single project's columnar storage directory.
+pub fn ProjectStore.open(
+    root_dir: str,
+    project_id: str,
+    cfg: StoreConfig,
+    now_ms: i64,
+    sip_key: std.crypto.SipKey,
+) -> ProjectStore needs { std.sys.Fs } fails { ColError } {
+    let proj_dir = std.path.join(std.path.join(root_dir, "projects"), project_id)
+    let logs_dir = std.path.join(proj_dir, "logs")
+    let parts_dir = std.path.join(proj_dir, "parts")
+    std.sys.Fs.make_dir_all(logs_dir) catch {
+        _ => fail ColError.Io { msg: "failed to create logs directory" }
+    }
+    std.sys.Fs.make_dir_all(parts_dir) catch {
+        _ => fail ColError.Io { msg: "failed to create parts directory" }
+    }
+
+    let people = PeopleStore.load(proj_dir.clone(), sip_key)
+    let parts = Vec.new<PartMeta>()
+    let max_part_id = 0u64
+    let persisted_max_seq_id = 0i64
+
+    // Scan existing immutable partitions, loading exact max_seq_id and persisted Bloom filter (P1-1)
+    let entries = std.sys.Fs.list(parts_dir) catch { _ => [] }
+    for e in entries {
+        let name = e.name
+        if name.ends_with(".tmp") {
+            let tmp_p = std.path.join(parts_dir, name)
+            let _ = try std.sys.Fs.remove(tmp_p)
+            continue
+        }
+        if !name.ends_with(".bgpart") { continue }
+        let full_path = std.path.join(parts_dir, name)
+        let hdr = read_part_header(full_path) catch { _ => continue }
+        let st_len = match (try std.sys.Fs.stat(full_path)) {
+            .Ok(st) => st.len,
+            .Err(_) => 0u64,
+        }
+        if hdr.part_id > max_part_id {
+            max_part_id = hdr.part_id
+        }
+        if hdr.max_seq_id > persisted_max_seq_id {
+            persisted_max_seq_id = hdr.max_seq_id
+        }
+        let bloom = read_part_bloom(full_path, hdr)
+        parts.push(PartMeta {
+            part_id: hdr.part_id,
+            path: full_path,
+            row_count: hdr.row_count,
+            min_ts_ms: hdr.min_ts_ms,
+            max_ts_ms: hdr.max_ts_ms,
+            max_seq_id: hdr.max_seq_id,
+            disk_bytes: st_len,
+            uuid_bloom: bloom,
+        })
+    }
+    parts.sort_by { a, b =>
+        if a.part_id < b.part_id { Ordering.Less } else if a.part_id > b.part_id { Ordering.Greater } else { Ordering.Equal }
+    }
+
+    // Replay WAL cleanly, skipping any event already persisted in a partition (seq_id <= persisted_max_seq_id)
+    let wal_path = std.path.join(logs_dir, "wal.blood")
+    let mem_rows = Vec.new<MemRow>()
+    let dedup = DedupRing.new(cfg.dedup_ring_cap, sip_key)
+    let wal_offset = 0u64
+    let wal_max_seq_id = persisted_max_seq_id
+
+    if (std.sys.Fs.exists(wal_path) catch { _ => false }) {
+        let wal_bytes = std.sys.Fs.read(wal_path) catch { _ => [] }
+        let replay = replay_wal_bytes(wal_bytes.view_of())
+        wal_offset = replay.valid_offset
+        if replay.truncated_tail {
+            let fd = std.sys.Fs.open(wal_path, std.sys.OpenHow.ReadWriteCreate) catch {
+                _ => fail ColError.Io { msg: "failed to open WAL for tail repair" }
+            }
+            let _ = try std.sys.Fs.truncate(fd, replay.valid_offset)
+            let _ = try std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)
+            let _ = try std.sys.Fs.close(move fd)
+        }
+        for rec in replay.records {
+            match rec {
+                WalRecord.Event { seq_id, ts_ms, person_id, event_uuid, event_name, distinct_id, props_json } => {
+                    // Crash-window idempotency: skip WAL events already present in flushed partitions
+                    if seq_id <= persisted_max_seq_id {
+                        continue
+                    }
+                    if seq_id > wal_max_seq_id {
+                        wal_max_seq_id = seq_id
+                    }
+                    if dedup.insert(event_uuid) {
+                        // WAL-authoritative person_id binding (P0-4)
+                        let use_pid = people.bind_wal_person(person_id, distinct_id, ts_ms)
+                        mem_rows.push(MemRow {
+                            seq_id: seq_id,
+                            ts_ms: ts_ms,
+                            person_id: use_pid,
+                            event_uuid: event_uuid.clone(),
+                            event_name: event_name.clone(),
+                            distinct_id: distinct_id.clone(),
+                            props_json: props_json.clone(),
+                        })
+                    }
+                },
+                WalRecord.Merge { anon_person_id, canonical_person_id } => {
+                    let _ = people.merge_ids(anon_person_id, canonical_person_id)
+                },
+                WalRecord.Tombstone { person_id, ts_ms: _ } => {
+                    let _ = people.add_tombstone(person_id)
+                },
+                WalRecord.PersonProps { person_id, props_json, ts_ms: _ } => {
+                    let canon = people.find_canonical(person_id)
+                    people.props.insert(canon, props_json.clone())
+                },
+            }
+        }
+    }
+
+    let wal = WalWriter.new(wal_path, wal_offset, now_ms, cfg.wal_sync_interval_ms)
+    ProjectStore {
+        project_id: project_id.clone(),
+        root_dir: root_dir.clone(),
+        logs_dir: logs_dir,
+        parts_dir: parts_dir,
+        cfg: cfg,
+        sip_key: sip_key,
+        wal: wal,
+        people: people,
+        dedup: dedup,
+        mem_rows: mem_rows,
+        parts: parts,
+        next_part_id: max_part_id + 1u64,
+        next_seq_id: wal_max_seq_id + 1i64,
+        last_part_flush_ms: now_ms,
+        total_accepted: 0u64,
+        total_deduped: 0u64,
+    }
+}
+
+/// Flush the active memtable to an immutable columnar partition, fsync people state, and truncate WAL cleanly.
+pub fn ProjectStore.flush_partition(mut s: ProjectStore, now_ms: i64) -> Option<PartMeta> needs { std.sys.Fs } fails { ColError } {
+    if s.mem_rows.is_empty() {
+        s.last_part_flush_ms = now_ms
+        return .None
+    }
+    let meta = write_partition(s.parts_dir, s.next_part_id, s.mem_rows.view_of(), s.sip_key)?
+    s.next_part_id += 1u64
+    s.parts.push(meta.clone())
+    s.mem_rows.clear()
+    s.people.sync_files()
+    s.wal.truncate_clean(now_ms)?
+    s.last_part_flush_ms = now_ms
+    .Some(meta)
+}
+
+/// Check if an event_uuid already exists in the recent dedup ring or any persisted partition (via Bloom).
+pub fn ProjectStore.has_uuid(s: ProjectStore, uuid: str) -> bool needs { std.sys.Fs } {
+    if s.dedup.contains(uuid) {
+        return true
+    }
+    if s.dedup.filled {
+        let i = s.parts.len()
+        while i > 0u64 {
+            i -= 1u64
+            let bm = s.parts[i].uuid_bloom.view_of()
+            if bm.len == BLOOM_BYTES && !bloom_might_contain(bm, uuid) {
+                continue
+            }
+            if part_contains_uuid(s.parts[i].path, uuid) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Ingest a batch of raw events atomically into WAL + memtable, flushing to a partition at threshold.
+pub fn ProjectStore.ingest_batch(mut s: ProjectStore, events: [RawEvent], now_ms: i64, force_sync: bool) -> FlushResult needs { std.sys.Fs } fails { ColError } {
+    if events.len == 0u64 {
+        let synced = s.wal.append_and_maybe_sync([], now_ms, force_sync)?
+        return FlushResult { accepted: 0u64, deduped: 0u64, part_flushed: false, wal_synced: synced }
+    }
+    let wal_batch = std.bytes.Bytes.with_capacity(events.len * 128u64)
+    let payload_buf = std.bytes.Bytes.with_capacity(256u64)
+    let new_people_buf = std.bytes.Bytes.new()
+
+    let accepted = 0u64
+    let deduped = 0u64
+
+    for i in 0..events.len {
+        let ev = events[i]
+        if s.has_uuid(ev.event_uuid) {
+            deduped += 1u64
+            continue
+        }
+        let (pid, is_new) = s.people.resolve_or_create(ev.distinct_id, ev.ts_ms)
+        if is_new {
+            new_people_buf.push_u64_le(pid)
+            new_people_buf.push_u64_le(ev.ts_ms.to_u64())
+            push_lp_str(mut new_people_buf, ev.distinct_id)
+        }
+        if !ev.anon_distinct_id.is_empty() && ev.anon_distinct_id != ev.distinct_id {
+            let (anon_pid, anon_new) = s.people.resolve_or_create(ev.anon_distinct_id, ev.ts_ms)
+            if anon_new {
+                new_people_buf.push_u64_le(anon_pid)
+                new_people_buf.push_u64_le(ev.ts_ms.to_u64())
+                push_lp_str(mut new_people_buf, ev.anon_distinct_id)
+            }
+            let (ra, rt, merged) = s.people.merge_ids(anon_pid, pid)
+            if merged {
+                s.people.append_merge(ra, rt)?
+                encode_wal_merge_payload(mut payload_buf, ra, rt)
+                encode_wal_frame(mut wal_batch, payload_buf.view_of())
+            }
+            pid = rt
+        }
+        // Merge $set_once (overwrite=false) and $set (overwrite=true) into existing person props (P0-4)
+        let has_set_once = !ev.set_once_json.is_empty() && ev.set_once_json != "{}"
+        let has_set = !ev.set_json.is_empty() && ev.set_json != "{}"
+        if has_set_once || has_set {
+            let cur_props = s.people.props.lookup(pid) ?? "{}"
+            let next_props = cur_props.clone()
+            if has_set_once {
+                next_props = merge_person_props_json(next_props, ev.set_once_json, false, s.sip_key)
+            }
+            if has_set {
+                next_props = merge_person_props_json(next_props, ev.set_json, true, s.sip_key)
+            }
+            if next_props != cur_props {
+                s.people.props.insert(pid, next_props.clone())
+                s.people.append_props(pid, next_props, force_sync)?
+                encode_wal_person_props_payload(mut payload_buf, pid, next_props, ev.ts_ms)
+                encode_wal_frame(mut wal_batch, payload_buf.view_of())
+            }
+        }
+        let seq = s.next_seq_id
+        s.next_seq_id += 1i64
+        encode_wal_event_payload(
+            mut payload_buf,
+            seq,
+            ev.ts_ms,
+            pid,
+            ev.event_uuid,
+            ev.event_name,
+            ev.distinct_id,
+            ev.props_json,
+        )
+        encode_wal_frame(mut wal_batch, payload_buf.view_of())
+        let _ = s.dedup.insert(ev.event_uuid)
+        s.mem_rows.push(MemRow {
+            seq_id: seq,
+            ts_ms: ev.ts_ms,
+            person_id: pid,
+            event_uuid: ev.event_uuid.clone(),
+            event_name: ev.event_name.clone(),
+            distinct_id: ev.distinct_id.clone(),
+            props_json: ev.props_json.clone(),
+        })
+        accepted += 1u64
+    }
+
+    if new_people_buf.len() > 0u64 {
+        s.people.append_new_people(new_people_buf.view_of(), force_sync)?
+    }
+    let synced = s.wal.append_and_maybe_sync(wal_batch.view_of(), now_ms, force_sync)?
+    s.total_accepted += accepted
+    s.total_deduped += deduped
+
+    let flushed = false
+    if s.mem_rows.len() >= s.cfg.part_flush_rows {
+        let _ = s.flush_partition(now_ms)?
+        flushed = true
+        synced = true
+    }
+    FlushResult { accepted: accepted, deduped: deduped, part_flushed: flushed, wal_synced: synced }
+}
+
+/// Apply a GDPR tombstone to a person (by person_id) immediately.
+pub fn ProjectStore.tombstone_person(mut s: ProjectStore, person_id: u64, now_ms: i64) -> u64 needs { std.sys.Fs } fails { ColError } {
+    let canon = s.people.add_tombstone(person_id)
+    s.people.append_tombstone(canon, now_ms)?
+    let pbuf = std.bytes.Bytes.with_capacity(24u64)
+    let fbuf = std.bytes.Bytes.with_capacity(40u64)
+    encode_wal_tombstone_payload(mut pbuf, canon, now_ms)
+    encode_wal_frame(mut fbuf, pbuf.view_of())
+    let _ = s.wal.append_and_maybe_sync(fbuf.view_of(), now_ms, true)?
+    canon
+}
+
+/// Periodic maintenance tick: fsync dirty WAL every `wal_sync_interval_ms` and flush aged memtable.
+pub fn ProjectStore.tick(mut s: ProjectStore, now_ms: i64) needs { std.sys.Fs } fails { ColError } {
+    if !s.mem_rows.is_empty() && (now_ms - s.last_part_flush_ms) >= s.cfg.part_flush_interval_ms {
+        let _ = s.flush_partition(now_ms)?
+        return ()
+    }
+    let synced = s.wal.append_and_maybe_sync([], now_ms, false)?
+    if synced {
+        s.people.sync_files()
+    }
+}
+
+/// Clean shutdown drain: flush memtable to immutable partition and fsync WAL + people files.
+pub fn ProjectStore.drain(mut s: ProjectStore, now_ms: i64) -> u64 needs { std.sys.Fs } fails { ColError } {
+    let pending = s.mem_rows.len()
+    if pending > 0u64 {
+        let _ = s.flush_partition(now_ms)?
+    } else {
+        let _ = s.wal.append_and_maybe_sync([], now_ms, true)?
+        s.people.sync_files()
+    }
+    pending
+}
+
+/// Total stored events across memtable and immutable partitions.
+pub fn ProjectStore.total_events(s: ProjectStore) -> u64 {
+    let total = s.mem_rows.len()
+    for i in 0..s.parts.len() {
+        total += s.parts[i].row_count
+    }
+    total
+}
+
+/// Total bytes on disk across all partitions + WAL + people files.
+pub fn ProjectStore.disk_bytes(s: ProjectStore) -> u64 needs { std.sys.Fs } {
+    let total = s.wal.offset
+    for i in 0..s.parts.len() {
+        total += s.parts[i].disk_bytes
+    }
+    let proj_dir = std.path.join(std.path.join(s.root_dir, "projects"), s.project_id)
+    let pfiles = ["people.blood", "people.merges", "people.tombstones", "people.props"]
+    for pf in pfiles {
+        let fp = std.path.join(proj_dir, pf)
+        match (try std.sys.Fs.stat(fp)) {
+            .Ok(st) => total += st.len,
+            .Err(_) => {},
+        }
+    }
+    total
+}
+
+/// Query recent events across memtable and immutable partitions (newest first), honoring tombstones.
+pub fn ProjectStore.query_recent_events(s: ProjectStore, filter_event: str, filter_person: u64, limit: u64) -> Vec<StoredEvent> needs { std.sys.Fs } fails { ColError } {
+    let lim = if limit == 0u64 { 50u64 } else { limit }
+    let out = Vec.new<StoredEvent>()
+
+    let i = s.mem_rows.len()
+    while i > 0u64 && out.len() < lim {
+        i -= 1u64
+        let r = s.mem_rows[i]
+        let canon = s.people.canonical_readonly(r.person_id)
+        if s.people.is_tombstoned(canon) { continue }
+        if filter_person > 0u64 && canon != s.people.canonical_readonly(filter_person) { continue }
+        if !filter_event.is_empty() && r.event_name != filter_event { continue }
+        out.push(StoredEvent {
+            id: r.seq_id,
+            event_uuid: r.event_uuid.clone(),
+            event_name: r.event_name.clone(),
+            person_id: canon,
+            distinct_id: r.distinct_id.clone(),
+            ts_ms: r.ts_ms,
+            props_json: r.props_json.clone(),
+        })
+    }
+
+    let pi = s.parts.len()
+    while pi > 0u64 && out.len() < lim {
+        pi -= 1u64
+        let rem = lim - out.len()
+        let rows = scan_part_events(s.parts[pi].path, filter_event, filter_person, rem, s.people)?
+        for r in rows {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+/// Look up stored person properties for a distinct_id (returns "{}" if missing or tombstoned).
+pub fn ProjectStore.get_person_props(s: ProjectStore, distinct_id: str) -> str {
+    let pid = match s.people.distinct_to_person.get_cloned_str(distinct_id) {
+        .Some(id) => id,
+        .None => return "{}",
+    }
+    let canon = s.people.canonical_readonly(pid)
+    if s.people.is_tombstoned(canon) {
+        return "{}"
+    }
+    s.people.props.lookup(canon) ?? "{}"
+}

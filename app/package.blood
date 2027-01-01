@@ -1,17 +1,16 @@
 Package {
     name: "bloodgauge"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "bloodgauge.main"
     caps: [.Fs, .Clock, .Random, .Env, .Stdio, .Net, .Process, .Scheduler]
     test_caps: [.Fs, .Clock, .Random, .Env, .Stdio]
     deps: [
+        Dep { name: "bloodgauge.columnar", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+        Dep { name: "bloodgauge.auth", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
         Dep { name: "bloodgauge.core", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
         Dep { name: "bloodgauge.mcp", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
         Dep { name: "bloodgauge.bench", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Net, .Clock, .Fs, .Random, .Process, .Scheduler] }
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
-        Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "sketch", source: .Blood }
         Dep { name: "bitmap", source: .Blood }
         Dep { name: "cache", source: .Blood, caps: [.Clock] }

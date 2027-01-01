@@ -1,0 +1,268 @@
+namespace bloodgauge.auth
+
+pub const DEFAULT_PROJECT_ID: str = "default"
+pub const DEFAULT_PROJECT_NAME: str = "Default Project"
+pub const DEFAULT_PROJECT_TOKEN: str = "phc_bloodgauge_default"
+
+/// Error returned by auth / multi-project registry operations.
+@derive(Eq)
+pub enum AuthError {
+    Unauthorized
+    Forbidden { scope: str }
+    BadInput { msg: str }
+    NotFound { msg: str }
+}
+
+/// Registered project metadata (multi-project / multi-environment isolation).
+@derive(std.Json)
+pub struct ProjectInfo {
+    pub id: str
+    pub name: str
+    pub env: str
+    pub token: str
+    pub created_at_ms: i64
+}
+
+/// Scoped Personal API Key (`phx_...`) for admin/query/write access.
+@derive(std.Json)
+pub struct ApiKeyInfo {
+    pub id: str
+    pub name: str
+    pub token_prefix: str
+    pub token_hash: str
+    pub scopes: Vec<str>
+    pub projects: Vec<str>
+    pub created_at_ms: i64
+}
+
+/// On-disk snapshot persisting both projects and hashed scoped Personal API Keys.
+@derive(std.Json)
+priv struct AuthSnapshot {
+    pub projects: Vec<ProjectInfo>
+    pub api_keys: Vec<ApiKeyInfo>
+}
+
+/// In-memory multi-project and scoped Personal API Key registry.
+pub struct AuthRegistry {
+    pub projects: Vec<ProjectInfo>
+    pub api_keys: Vec<ApiKeyInfo>
+    pub admin_token: str
+}
+
+/// Constant-time string comparison.
+pub fn ct_eq(expected: str, provided: str) -> bool {
+    if expected.is_empty() || provided.is_empty() {
+        return false
+    }
+    std.crypto.ct_eq(std.bytes.of_str(expected).view_of(), std.bytes.of_str(provided).view_of())
+}
+
+/// BLAKE3 hex digest for storing Personal API Key hashes without plaintext.
+pub fn hash_token(token: str) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str("bloodgauge-key-v2:").view_of())
+    h.update(std.bytes.of_str(token).view_of())
+    let digest = h.finish()
+    let hex_chars = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..32 {
+        let b = digest[i]
+        out.push_byte(hex_chars.byte((b >> 4u8).to_u64()))
+        out.push_byte(hex_chars.byte((b & 0x0fu8).to_u64()))
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Initialize registry with the default project (`phc_bloodgauge_default`).
+pub fn AuthRegistry.new(admin_token: str, now_ms: i64) -> AuthRegistry {
+    let default_proj = ProjectInfo {
+        id: DEFAULT_PROJECT_ID,
+        name: DEFAULT_PROJECT_NAME,
+        env: "prod",
+        token: DEFAULT_PROJECT_TOKEN,
+        created_at_ms: now_ms,
+    }
+    AuthRegistry {
+        projects: [default_proj],
+        api_keys: Vec.new<ApiKeyInfo>(),
+        admin_token: admin_token.clone(),
+    }
+}
+
+/// Validate project id characters ([a-zA-Z0-9_-], 1..=64 bytes).
+pub fn is_valid_project_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64u64 { return false }
+    let raw = std.bytes.of_str(id)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Return true if a project with the given id is registered.
+pub fn AuthRegistry.has_project(r: AuthRegistry, id: str) -> bool {
+    for i in 0..r.projects.len() {
+        if r.projects[i].id == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Register a new project or return BadInput if id/token already exists.
+pub fn AuthRegistry.add_project(mut r: AuthRegistry, id: str, name: str, env: str, token: str, now_ms: i64) -> ProjectInfo fails { AuthError } {
+    let clean_id = id.trim().clone()
+    let clean_tok = token.trim().clone()
+    if !is_valid_project_id(clean_id) {
+        fail AuthError.BadInput { msg: "invalid project id" }
+    }
+    if !clean_tok.starts_with("phc_") || clean_tok.len() < 8u64 {
+        fail AuthError.BadInput { msg: "project token must start with phc_" }
+    }
+    for i in 0..r.projects.len() {
+        if r.projects[i].id == clean_id {
+            fail AuthError.BadInput { msg: "project id already exists" }
+        }
+        if ct_eq(r.projects[i].token, clean_tok) {
+            fail AuthError.BadInput { msg: "project token already exists" }
+        }
+    }
+    let info = ProjectInfo {
+        id: clean_id,
+        name: if name.trim().is_empty() { id.clone() } else { name.trim().clone() },
+        env: if env.trim().is_empty() { "prod" } else { env.trim().clone() },
+        token: clean_tok,
+        created_at_ms: now_ms,
+    }
+    r.projects.push(info.clone())
+    info
+}
+
+/// Register a scoped Personal API Key (stored hashed).
+pub fn AuthRegistry.add_api_key(mut r: AuthRegistry, id: str, name: str, raw_token: str, scopes: Vec<str>, projects: Vec<str>, now_ms: i64) -> ApiKeyInfo fails { AuthError } {
+    let clean_id = id.trim().clone()
+    if clean_id.is_empty() {
+        fail AuthError.BadInput { msg: "api key id required" }
+    }
+    for i in 0..r.api_keys.len() {
+        if r.api_keys[i].id == clean_id {
+            fail AuthError.BadInput { msg: "api key id already exists" }
+        }
+    }
+    let tok = raw_token.trim().clone()
+    if !tok.starts_with("phx_") || tok.len() < 10u64 {
+        fail AuthError.BadInput { msg: "personal API key must start with phx_" }
+    }
+    let prefix = tok[0..10].clone()
+    let info = ApiKeyInfo {
+        id: clean_id,
+        name: name.clone(),
+        token_prefix: prefix,
+        token_hash: hash_token(tok),
+        scopes: scopes.clone(),
+        projects: projects.clone(),
+        created_at_ms: now_ms,
+    }
+    r.api_keys.push(info.clone())
+    info
+}
+
+/// Delete a Personal API Key by id.
+pub fn AuthRegistry.delete_api_key(mut r: AuthRegistry, id: str) -> bool {
+    let next = Vec.with_capacity<ApiKeyInfo>(r.api_keys.len())
+    let removed = false
+    for i in 0..r.api_keys.len() {
+        if r.api_keys[i].id == id {
+            removed = true
+        } else {
+            next.push(r.api_keys[i].clone())
+        }
+    }
+    r.api_keys = next
+    removed
+}
+
+/// Constant-time lookup of a project by its public ingestion token (`phc_...`).
+pub fn AuthRegistry.resolve_project_by_token(r: AuthRegistry, token: str) -> Option<ProjectInfo> {
+    let t = token.trim()
+    if t.is_empty() { return .None }
+    let matched: Option<ProjectInfo> = .None
+    for i in 0..r.projects.len() {
+        if ct_eq(r.projects[i].token, t) {
+            matched = .Some(r.projects[i].clone())
+        }
+    }
+    matched
+}
+
+/// Check if an admin token or scoped Personal API Key satisfies `required_scope` on `project_id`.
+/// When no admin_token and no api_keys are configured (local loopback mode), allows access.
+pub fn AuthRegistry.authorize(r: AuthRegistry, token: str, required_scope: str, project_id: str) -> bool {
+    if r.admin_token.trim().is_empty() && r.api_keys.is_empty() {
+        return true
+    }
+    let t = token.trim()
+    if t.is_empty() { return false }
+    if !r.admin_token.trim().is_empty() && ct_eq(r.admin_token, t) {
+        return true
+    }
+    let provided_hash = hash_token(t)
+    let ok = false
+    for i in 0..r.api_keys.len() {
+        let k = r.api_keys[i]
+        if !ct_eq(k.token_hash, provided_hash) {
+            continue
+        }
+        let proj_ok = k.projects.is_empty() || k.projects.contains("*") || k.projects.contains(project_id)
+        let scope_ok = k.scopes.contains("admin:*") || k.scopes.contains("*") || k.scopes.contains(required_scope)
+        if proj_ok && scope_ok {
+            ok = true
+        }
+    }
+    ok
+}
+
+/// Check if token is the root admin token (or loopback mode with no admin_token).
+pub fn AuthRegistry.is_admin(r: AuthRegistry, token: str) -> bool {
+    if r.admin_token.trim().is_empty() {
+        return true
+    }
+    ct_eq(r.admin_token, token.trim())
+}
+
+/// Persist both projects and hashed API keys atomically to `<data_dir>/auth.json`.
+pub fn AuthRegistry.save(r: AuthRegistry, data_dir: str) needs { std.sys.Fs } fails { AuthError } {
+    std.sys.Fs.make_dir_all(data_dir) catch { _ => fail AuthError.BadInput { msg: "failed to create data dir" } }
+    let path = std.path.join(data_dir, "auth.json")
+    let tmp = std.path.join(data_dir, "auth.json.tmp")
+    let snap = AuthSnapshot { projects: r.projects.clone(), api_keys: r.api_keys.clone() }
+    std.sys.write_text(tmp, std.json.encode(snap)) catch { _ => fail AuthError.BadInput { msg: "failed to write auth.json" } }
+    std.sys.Fs.rename(tmp, path) catch { _ => fail AuthError.BadInput { msg: "failed to rename auth.json" } }
+}
+
+/// Load multi-project registry and hashed API keys from `<data_dir>/auth.json` (fallback: `projects.json`).
+pub fn AuthRegistry.load(data_dir: str, admin_token: str, now_ms: i64) -> AuthRegistry needs { std.sys.Fs } {
+    let reg = AuthRegistry.new(admin_token, now_ms)
+    let auth_path = std.path.join(data_dir, "auth.json")
+    if (std.sys.Fs.exists(auth_path) catch { _ => false }) {
+        let text = std.sys.Fs.read_text(auth_path) catch { _ => return reg }
+        if (try std.json.decode<AuthSnapshot>(text)) is .Ok(snap) {
+            if !snap.projects.is_empty() {
+                reg.projects = snap.projects
+            }
+            reg.api_keys = snap.api_keys
+            return reg
+        }
+    }
+    let legacy_path = std.path.join(data_dir, "projects.json")
+    if (std.sys.Fs.exists(legacy_path) catch { _ => false }) {
+        let text = std.sys.Fs.read_text(legacy_path) catch { _ => return reg }
+        let loaded = std.json.decode<Vec<ProjectInfo>>(text) catch { _ => return reg }
+        if !loaded.is_empty() {
+            reg.projects = loaded
+        }
+    }
+    reg
+}

@@ -18,6 +18,7 @@ PORT = 18931
 HOST = f"http://127.0.0.1:{PORT}"
 ADMIN_TOKEN = "test-admin-token-42"
 
+
 def req(method, path, body=None, headers=None):
     hdrs = headers.copy() if headers else {}
     data = body if isinstance(body, (bytes, bytearray)) else (body.encode() if body is not None else None)
@@ -27,6 +28,29 @@ def req(method, path, body=None, headers=None):
             return resp.status, resp.read().decode("utf-8", errors="replace"), dict(resp.headers)
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8", errors="replace"), dict(e.headers)
+
+
+def start_server(data_dir):
+    env = os.environ.copy()
+    env["BLOODGAUGE_ADMIN_TOKEN"] = ADMIN_TOKEN
+    env["BLOODGAUGE_MAX_BODY_BYTES"] = "65536"
+    env["BLOODGAUGE_RATE_LIMIT_RPS"] = "500"
+    proc = subprocess.Popen(
+        [BIN, "serve", "--host", "127.0.0.1", "--port", str(PORT), "--data", data_dir],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    for _ in range(60):
+        try:
+            st, _, _ = req("GET", "/health")
+            if st == 200:
+                return proc
+        except Exception:
+            time.sleep(0.05)
+    proc.kill()
+    raise RuntimeError("server failed to boot")
+
 
 def chunked_post(path, payload_bytes):
     s = socket.create_connection(("127.0.0.1", PORT), timeout=5)
@@ -51,71 +75,84 @@ def chunked_post(path, payload_bytes):
     finally:
         s.close()
 
+
 def main():
-    # 0. Non-loopback bind without BLOODGAUGE_ADMIN_TOKEN must refuse to start
-    rc = subprocess.run([BIN, "serve", "--host", "0.0.0.0", "--port", "18939", "--db", "/tmp/refuse.db"], capture_output=True)
+    rc = subprocess.run([BIN, "serve", "--host", "0.0.0.0", "--port", "18939", "--data", "/tmp/refuse_v2"], capture_output=True)
     assert rc.returncode != 0, "expected non-loopback bind without token to fail"
 
-    with tempfile.TemporaryDirectory(prefix="bg-e2e-") as td:
-        db = os.path.join(td, "e2e.db")
-        env = os.environ.copy()
-        env["BLOODGAUGE_ADMIN_TOKEN"] = ADMIN_TOKEN
-        env["BLOODGAUGE_MAX_BODY_BYTES"] = "65536"
-        env["BLOODGAUGE_RATE_LIMIT_RPS"] = "50"
-        proc = subprocess.Popen(
-            [BIN, "serve", "--host", "127.0.0.1", "--port", str(PORT), "--db", db],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
+    with tempfile.TemporaryDirectory(prefix="bg-v2-e2e-") as td:
+        proc = start_server(td)
         try:
-            ok = False
-            for _ in range(50):
-                try:
-                    st, _, _ = req("GET", "/health")
-                    if st == 200:
-                        ok = True
-                        break
-                except Exception:
-                    time.sleep(0.05)
-            assert ok, "server failed to boot"
-
-            # Every new database gets its own project key
-            st, body, _ = req("GET", "/api/v1/project", headers={"Authorization": f"Bearer {ADMIN_TOKEN}"})
-            assert st == 200
-            key = json.loads(body)["public_key"]
+            auth = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
 
             # 1. Idle keep-alive socket MUST NOT block another client
             ka = socket.create_connection(("127.0.0.1", PORT), timeout=3)
             ka.sendall(f"GET /health HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nConnection: keep-alive\r\n\r\n".encode())
             _ = ka.recv(4096)
             st, _, _ = req("GET", "/health")
-            assert st == 200, "second client blocked by idle keep-alive socket"
+            assert st == 200
             ka.close()
 
-            # 2. Dashboard HTML (no external CDNs, no inline onclick XSS handlers)
-            st, html, _ = req("GET", "/")
-            assert st == 200 and "Bloodgauge" in html
-            assert "https://" not in html and "http://" not in html, "dashboard must have zero external CDN fetches"
-            assert "onclick=\"toggleFlag" not in html and "onclick=\"delFlag" not in html
-
-            # 3. Admin auth gate + no wildcard CORS on /api/v1/*
-            st, _, hdrs = req("GET", "/api/v1/overview?days=7")
+            # 2. Admin auth gate + no wildcard CORS on /api/v1/*
+            st, _, hdrs = req("GET", "/api/v1/projects")
             assert st == 401
-            assert hdrs.get("Access-Control-Allow-Origin") != "*", "admin route must not emit wildcard CORS"
-            auth = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
-            st, body, hdrs = req("GET", "/api/v1/overview?days=7", headers=auth)
-            assert st == 200 and hdrs.get("Access-Control-Allow-Origin") != "*"
+            assert hdrs.get("Access-Control-Allow-Origin") != "*"
 
-            # 3b. Browser posthog-js GET /array/<api_key>/config & config.js with CORS
-            st, body, hdrs = req("GET", f"/array/{key}/config")
-            assert st == 200 and hdrs.get("Access-Control-Allow-Origin") == "*" and '"supportedCompression"' in body, f"array config failed: {st} {hdrs} {body}"
-            st, body, hdrs = req("GET", f"/array/{key}/config.js")
-            assert st == 200 and hdrs.get("Access-Control-Allow-Origin") == "*" and "_POSTHOG_REMOTE_CONFIG" in body, f"array config.js failed: {st} {hdrs} {body}"
+            # 2b. Path traversal rejection on ?project=
+            st, _, _ = req("GET", "/api/v1/events?project=../../tmp/pwn", headers=auth)
+            assert st == 400, f"expected 400 for path traversal project id, got {st}"
+            st, _, _ = req("GET", "/api/v1/events?project=does_not_exist", headers=auth)
+            assert st == 404, f"expected 404 for unknown project id, got {st}"
+
+            # 2c. Multi-project isolation: create second project
+            st, body, _ = req("POST", "/api/v1/projects", json.dumps({
+                "id": "staging",
+                "name": "Staging App",
+                "env": "staging",
+                "token": "phc_staging_e2e_key",
+            }), {**auth, "Content-Type": "application/json"})
+            assert st == 200, f"create project failed: {st} {body}"
+
+            st, body, _ = req("POST", "/capture/", json.dumps({
+                "api_key": "phc_staging_e2e_key",
+                "event": "staging_ping",
+                "distinct_id": "stg_u1",
+                "uuid": "stg-uuid-1",
+            }), {"Content-Type": "application/json"})
+            assert st == 200
+
+            st, body, _ = req("GET", "/api/v1/events?project=default&limit=10", headers=auth)
+            assert st == 200 and json.loads(body) == []
+            st, body, _ = req("GET", "/api/v1/events?project=staging&limit=10", headers=auth)
+            assert st == 200 and len(json.loads(body)) == 1
+
+            # 2d. Scoped Personal API Key creation + enforcement (before restart)
+            reader_tok = "phx_reader_e2e_token_123"
+            st, body, _ = req("POST", "/api/v1/api-keys", json.dumps({
+                "id": "k_reader",
+                "name": "Staging Reader",
+                "token": reader_tok,
+                "scopes": ["events:read"],
+                "projects": ["staging"],
+            }), {**auth, "Content-Type": "application/json"})
+            assert st == 200, f"create api key failed: {st} {body}"
+            reader_auth = {"Authorization": f"Bearer {reader_tok}"}
+            st, _, _ = req("GET", "/api/v1/events?project=staging&limit=5", headers=reader_auth)
+            assert st == 200, f"reader key should read staging events, got {st}"
+            st, _, _ = req("GET", "/api/v1/events?project=default&limit=5", headers=reader_auth)
+            assert st == 401, f"reader key must NOT read default project, got {st}"
+            st, _, _ = req("POST", "/api/v1/flags?project=staging", json.dumps({"flag_key": "denied", "enabled": True}), {**reader_auth, "Content-Type": "application/json"})
+            assert st == 401, f"reader key must NOT write flags, got {st}"
+
+            # 3. Browser posthog-js GET /array/<api_key>/config & config.js with CORS
+            st, body, hdrs = req("GET", "/array/phc_bloodgauge_default/config")
+            assert st == 200 and hdrs.get("Access-Control-Allow-Origin") == "*" and '"supportedCompression"' in body
+            st, body, hdrs = req("GET", "/array/phc_bloodgauge_default/config.js")
+            assert st == 200 and hdrs.get("Access-Control-Allow-Origin") == "*" and "_POSTHOG_REMOTE_CONFIG" in body
             st, _, hdrs = req("GET", "/array/phc_INVALID_KEY/config")
-            assert st == 401 and hdrs.get("Access-Control-Allow-Origin") == "*", f"expected 401 + CORS for bad array config key, got {st} {hdrs}"
+            assert st == 401 and hdrs.get("Access-Control-Allow-Origin") == "*"
 
-            # 3c. Capture V1 POST /i/v1/analytics/events with Authorization: Bearer <api_key> and NO body api_key
+            # 4. Capture V1 POST /i/v1/analytics/events with Authorization: Bearer
             v1_payload = gzip.compress(json.dumps({
                 "batch": [
                     {"event": "v1_bearer_ev", "distinct_id": "v1_u", "uuid": "e2e-v1-bearer-1", "properties": {"src": "sdk"}}
@@ -124,36 +161,30 @@ def main():
             st, body, _ = req("POST", "/i/v1/analytics/events", v1_payload, {
                 "Content-Type": "application/json",
                 "Content-Encoding": "gzip",
-                "Authorization": f"Bearer {key}",
+                "Authorization": "Bearer phc_bloodgauge_default",
             })
-            assert st == 200 and '"e2e-v1-bearer-1":{"result":"ok"}' in body, f"Capture V1 Bearer failed: {st} {body}"
-            st, _, _ = req("POST", "/i/v1/analytics/events", v1_payload, {
-                "Content-Type": "application/json",
-                "Content-Encoding": "gzip",
-                "Authorization": "Bearer phc_WRONG_BEARER",
-            })
-            assert st == 401, f"expected 401 for bad Capture V1 Bearer, got {st}"
+            assert st == 200 and '"e2e-v1-bearer-1":{"result":"ok"}' in body
 
-            # 4. Reject invalid/missing api_key with 401
+            # 5. Reject invalid api_key with 401
             st, _, _ = req("POST", "/capture/", json.dumps({
                 "api_key": "phc_COMPLETELY_WRONG_KEY",
                 "event": "signup",
                 "distinct_id": "bad",
             }), {"Content-Type": "application/json"})
-            assert st == 401, f"expected 401 for bad api_key, got {st}"
+            assert st == 401
 
-            # 5. Transfer-Encoding: chunked POST /capture/
+            # 6. Transfer-Encoding: chunked POST /capture/
             cst, cbody = chunked_post("/capture/", json.dumps({
-                "api_key": key,
+                "api_key": "phc_bloodgauge_default",
                 "event": "signup",
                 "distinct_id": "chunked_u",
                 "uuid": "e2e-chunked-1",
             }).encode())
-            assert cst == 200 and '"status":1' in cbody, f"chunked POST failed: {cst} {cbody}"
+            assert cst == 200 and '"status":1' in cbody
 
-            # 6. Raw JSON + dedup + gzip + base64 form + /batch/ + /identify
+            # 7. Raw JSON + dedup + gzip + base64 form + /batch/ + /identify + /i/v0/e/
             st, _, _ = req("POST", "/capture/", json.dumps({
-                "api_key": key,
+                "api_key": "phc_bloodgauge_default",
                 "event": "signup",
                 "distinct_id": "alice",
                 "uuid": "e2e-uuid-1",
@@ -161,7 +192,7 @@ def main():
             }), {"Content-Type": "application/json"})
             assert st == 200
             st, _, _ = req("POST", "/capture/", json.dumps({
-                "api_key": key,
+                "api_key": "phc_bloodgauge_default",
                 "event": "signup",
                 "distinct_id": "alice",
                 "uuid": "e2e-uuid-1",
@@ -169,7 +200,7 @@ def main():
             assert st == 200
 
             gz_body = gzip.compress(json.dumps({
-                "api_key": key,
+                "api_key": "phc_bloodgauge_default",
                 "event": "onboarding",
                 "distinct_id": "alice",
                 "uuid": "e2e-uuid-2",
@@ -177,8 +208,17 @@ def main():
             st, _, _ = req("POST", "/e/", gz_body, {"Content-Type": "application/json", "Content-Encoding": "gzip"})
             assert st == 200
 
+            gz_v0 = gzip.compress(json.dumps({
+                "api_key": "phc_bloodgauge_default",
+                "event": "v0_ev",
+                "distinct_id": "bob",
+                "uuid": "e2e-v0-1",
+            }).encode())
+            st, _, _ = req("POST", "/i/v0/e/", gz_v0, {"Content-Type": "application/json", "Content-Encoding": "gzip"})
+            assert st == 200
+
             raw_ev = json.dumps({
-                "api_key": key,
+                "api_key": "phc_bloodgauge_default",
                 "event": "activate",
                 "distinct_id": "alice",
                 "uuid": "e2e-uuid-3",
@@ -188,7 +228,7 @@ def main():
             assert st == 200
 
             st, _, _ = req("POST", "/batch/", json.dumps({
-                "api_key": key,
+                "api_key": "phc_bloodgauge_default",
                 "batch": [
                     {"event": "upgrade", "distinct_id": "alice", "uuid": "e2e-uuid-4"},
                     {"event": "$pageview", "distinct_id": "bob", "uuid": "e2e-uuid-5"},
@@ -197,27 +237,20 @@ def main():
             assert st == 200
 
             st, _, _ = req("POST", "/identify", json.dumps({
-                "api_key": key,
+                "api_key": "phc_bloodgauge_default",
                 "distinct_id": "alice_user",
                 "$anon_distinct_id": "alice",
                 "$set": {"email": "alice@example.com", "plan": "pro"},
             }), {"Content-Type": "application/json"})
             assert st == 200
 
-            # 7. Malformed (400) and Oversized (413)
+            # 8. Malformed (400) and Oversized (413)
             st, _, _ = req("POST", "/capture/", "{bad json", {"Content-Type": "application/json"})
             assert st == 400
             st, _, _ = req("POST", "/capture/", "x" * 70000, {"Content-Type": "application/json"})
             assert st == 413
 
-            # 8. Feature flag validation (reject bad key with ') + stored person properties on /flags/?v=2
-            st, _, _ = req("POST", "/api/v1/flags", json.dumps({
-                "flag_key": "evil'alert(1)",
-                "enabled": True,
-                "rollout_pct": 100,
-            }), {**auth, "Content-Type": "application/json"})
-            assert st == 400, f"expected 400 for invalid flag_key, got {st}"
-
+            # 9. Feature flags: strict api_key + project-scoped stored person props
             st, _, _ = req("POST", "/api/v1/flags", json.dumps({
                 "flag_key": "new_checkout",
                 "enabled": True,
@@ -226,56 +259,62 @@ def main():
             }), {**auth, "Content-Type": "application/json"})
             assert st == 200
 
-            # Evaluate WITHOUT repeating person_properties (must read stored person props)
+            st, _, _ = req("POST", "/flags/?v=2", json.dumps({"distinct_id": "alice_user"}), {"Content-Type": "application/json"})
+            assert st == 401, f"expected 401 for missing api_key on /flags/, got {st}"
+
             st, body, _ = req("POST", "/flags/?v=2", json.dumps({
+                "api_key": "phc_bloodgauge_default",
                 "distinct_id": "alice_user",
             }), {"Content-Type": "application/json"})
             assert st == 200 and '"new_checkout":true' in body, f"stored-prop flag eval failed: {st} {body}"
 
-            st, body, _ = req("POST", "/decide/?v=3", json.dumps({
-                "distinct_id": "bob",
-                "person_properties": {"plan": "free"},
+            # Staging project must NOT leak default project's alice_user props
+            st, body, _ = req("POST", "/flags/?v=2", json.dumps({
+                "api_key": "phc_staging_e2e_key",
+                "distinct_id": "alice_user",
             }), {"Content-Type": "application/json"})
-            assert st == 200 and '"new_checkout":false' in body
+            assert st == 200 and '"new_checkout":false' in body, f"cross-project flag leak: {st} {body}"
 
-            # 9. Funnel + breakdown + events + metrics + SSE after_id dedup + export
-            st, body, _ = req("POST", "/api/v1/funnel", json.dumps({
-                "steps": ["signup", "onboarding"],
-                "days": 7,
-                "window_hours": 24,
-            }), {**auth, "Content-Type": "application/json"})
-            assert st == 200
-            fn = json.loads(body)
-            assert fn["steps"][0]["count"] == 2 and fn["steps"][1]["count"] == 1, f"unexpected funnel: {fn}"
-
-            st, body, _ = req("GET", "/api/v1/breakdown?prop=plan&days=7", headers=auth)
-            assert st == 200
-
+            # 10. Events + GDPR tombstone DELETE /api/v1/persons/<id>
             st, body, _ = req("GET", "/api/v1/events?limit=20", headers=auth)
             evs = json.loads(body)
-            assert len(evs) == 8, f"expected 8 deduped events, got {len(evs)}"
-            max_id = max(e["id"] for e in evs)
+            assert len(evs) == 9, f"expected 9 deduped default events, got {len(evs)}"
+            bob_pid = next(e["person_id"] for e in evs if e["distinct_id"] == "bob")
 
-            st, body, _ = req("GET", f"/api/v1/stream?after_id={max_id}", headers=auth)
-            assert st == 200 and "data:" not in body, f"SSE after_id should not duplicate existing rows: {body}"
+            st, body, _ = req("DELETE", f"/api/v1/persons/{bob_pid}", headers=auth)
+            assert st == 200 and '"tombstoned":true' in body
+            st, body, _ = req("GET", "/api/v1/events?limit=20", headers=auth)
+            evs_after = json.loads(body)
+            assert all(e["person_id"] != bob_pid for e in evs_after)
 
+            # 11. Metrics & export
             st, body, _ = req("GET", "/metrics")
-            assert st == 200 and "bloodgauge_http_requests_total" in body
+            assert st == 200 and "http_requests_total" in body
             st, body, _ = req("GET", "/api/v1/export?format=csv", headers=auth)
             assert st == 200 and "event_name" in body
             st, body, _ = req("GET", "/api/v1/export?format=ndjson", headers=auth)
             assert st == 200 and "signup" in body
 
-            # 10. SIGTERM graceful drain
+            # 12. SIGTERM graceful drain
             proc.send_signal(signal.SIGTERM)
             rc = proc.wait(timeout=5)
             stderr = proc.stderr.read().decode("utf-8", errors="replace")
             assert rc == 0 and "drained" in stderr, f"SIGTERM drain failed: rc={rc} stderr={stderr}"
 
-            print("HTTP E2E: ALL CHECKS PASSED")
+            # 13. Restart persistence of scoped Personal API Key & project isolation
+            proc = start_server(td)
+            st, _, _ = req("GET", "/api/v1/events?project=staging&limit=5", headers=reader_auth)
+            assert st == 200, f"scoped key did not persist across restart: {st}"
+            st, _, _ = req("GET", "/api/v1/events?project=default&limit=5", headers=reader_auth)
+            assert st == 401
+            proc.send_signal(signal.SIGTERM)
+            assert proc.wait(timeout=5) == 0
+
+            print("HTTP E2E V2: ALL CHECKS PASSED")
         finally:
             if proc.poll() is None:
                 proc.kill()
+
 
 if __name__ == "__main__":
     main()

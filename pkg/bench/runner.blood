@@ -8,18 +8,10 @@ pub struct BenchReport {
     pub seed: u64
     pub ingest_ms: f64
     pub ingest_eps: f64
-    pub funnel_ms: f64
-    pub funnel_step1: u64
-    pub funnel_step2: u64
-    pub funnel_step3: u64
-    pub funnel_step4: u64
-    pub retention_ms: f64
-    pub dau_ms: f64
-    pub dau_approx: u64
-    pub dau_exact: u64
-    pub dau_error_pct: f64
+    pub part_count: u64
+    pub disk_bytes: u64
+    pub bytes_per_event: f64
     pub flag_eval_p95_us: f64
-    pub db_bytes: u64
 }
 
 @overflow(wrap)
@@ -28,133 +20,102 @@ priv fn lcg_next(mut state: u64) -> u64 {
     state
 }
 
-/// Generate a deterministic SaaS event dataset with realistic drop-off (100% -> ~65% -> ~40% -> ~18%)
-/// and benchmark ingest, funnel, retention, HyperLogLog DAU accuracy/speed, and flag eval latency.
-pub fn run_benchmark(db_path: str, events: u64, users: u64, seed: u64) -> BenchReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.sys.IoError, bloodgauge.core.GaugeError } {
+/// Benchmark the Bloodgauge v2 columnar storage engine with realistic SaaS PostHog events.
+pub fn run_benchmark(data_dir: str, events: u64, users: u64, seed: u64) -> BenchReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bloodgauge.columnar.ColError, bloodgauge.core.GaugeError } {
     let sip_key = std.crypto.SipKey.random() catch { _ => std.crypto.SipKey.from_bytes([7u8; 16]) }
     let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
     let day_ms = 86400i64 * 1000i64
     let base_day_ms = (now_ms / day_ms) * day_ms
-
-    let step_names = ["signup", "onboarding", "activate", "upgrade"]
+    let step_names = ["signup", "onboarding", "activate", "upgrade", "$$pageview"]
+    let plans = ["free", "pro", "enterprise"]
+    let countries = ["US", "DE", "GB", "CA", "JP"]
+    let browsers = ["Chrome", "Safari", "Firefox", "Arc"]
+    let oses = ["macOS", "iOS", "Windows", "Linux"]
+    let devices = ["Desktop", "Mobile", "Tablet"]
+    let paths = ["/", "/pricing", "/docs", "/dashboard", "/settings"]
+    let refs = ["https://google.com", "https://github.com", "https://news.ycombinator.com", ""]
     let rng = if seed == 0u64 { 1u64 } else { seed }
 
-    provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions {}) } {
-        bloodgauge.core.ensure_schema(now_ms, bloodgauge.core.DEFAULT_PROJECT_KEY)?
-        let t_ingest0 = std.sys.Clock.now()
-        let batch_size = 1000u64
-        let batch = Vec.with_capacity<bloodgauge.core.IngestEvent>(batch_size)
-        let journey = 0u64
-        let emitted = 0u64
+    let cfg = bloodgauge.columnar.StoreConfig.defaults()
+    let store = bloodgauge.columnar.ProjectStore.open(data_dir, "bench", cfg, now_ms, sip_key)?
+    let batch_size = 1000u64
+    let batch = Vec.with_capacity<bloodgauge.columnar.RawEvent>(batch_size)
 
-        while emitted < events {
-            let r = lcg_next(mut rng)
-            let user_idx = journey % users
-            let day_off = (journey % 28u64).to_i64()
-            let did = "user_${user_idx}"
-            let pct = r % 100u64
-            let max_step = if pct < 18u64 { 4u64 } else if pct < 40u64 { 3u64 } else if pct < 65u64 { 2u64 } else { 1u64 }
-            for s in 0..max_step {
-                if emitted >= events { break }
-                let ev_name = step_names[s].clone()
-                let ts_ms = base_day_ms - (day_off * day_ms) + (s.to_i64() * 60000i64)
-                let uuid = "ev_${seed}_${emitted}"
-                batch.push(bloodgauge.core.IngestEvent {
-                    event_uuid: uuid,
-                    api_key: bloodgauge.core.DEFAULT_PROJECT_KEY,
-                    event_name: ev_name,
-                    distinct_id: did.clone(),
-                    anon_distinct_id: "",
-                    ts_ms: ts_ms,
-                    props_json: "{\"plan\":\"pro\",\"step\":${s}}",
-                    set_json: "{}",
-                    set_once_json: "{}",
-                })
-                emitted += 1u64
-                if batch.len() >= batch_size {
-                    let _ = bloodgauge.core.ingest_batch_tx(batch.view_of(), sip_key)?
-                    batch.clear()
-                }
-            }
-            journey += 1u64
-        }
-        if !batch.is_empty() {
-            let _ = bloodgauge.core.ingest_batch_tx(batch.view_of(), sip_key)?
+    let t0 = std.sys.Clock.now()
+    let emitted = 0u64
+    while emitted < events {
+        let r = lcg_next(mut rng)
+        let uidx = r % users
+        let did = "user_${uidx}"
+        let ev_name = step_names[(r >> 16u64) % 5u64].clone()
+        let plan = plans[(r >> 20u64) % 3u64].clone()
+        let country = countries[(r >> 24u64) % 5u64].clone()
+        let browser = browsers[(r >> 28u64) % 4u64].clone()
+        let os_name = oses[(r >> 32u64) % 4u64].clone()
+        let device = devices[(r >> 36u64) % 3u64].clone()
+        let path_s = paths[(r >> 40u64) % 5u64].clone()
+        let ref_s = refs[(r >> 44u64) % 4u64].clone()
+        let sess_id = "s_${uidx}_${(emitted / 10u64) % 4u64}"
+        let day_off = ((r >> 28u64) % 30u64).to_i64()
+        let ts_ms = base_day_ms - (day_off * day_ms) + ((emitted % 86400u64).to_i64() * 1000i64)
+        batch.push(bloodgauge.columnar.RawEvent {
+            event_uuid: "ev_${seed}_${emitted}",
+            event_name: ev_name,
+            distinct_id: did,
+            anon_distinct_id: "",
+            ts_ms: ts_ms,
+            props_json: "{\"$$current_url\":\"https://app.example.com${path_s}\",\"$$pathname\":\"${path_s}\",\"$$referrer\":\"${ref_s}\",\"$$browser\":\"${browser}\",\"$$os\":\"${os_name}\",\"$$device_type\":\"${device}\",\"$$session_id\":\"${sess_id}\",\"plan\":\"${plan}\",\"country\":\"${country}\"}",
+            set_json: "{}",
+            set_once_json: "{}",
+        })
+        emitted += 1u64
+        if batch.len() >= batch_size {
+            let _ = store.ingest_batch(batch.view_of(), now_ms, false)?
             batch.clear()
         }
-        let ingest_ms = (std.sys.Clock.now() - t_ingest0).to_f64() / 1_000_000.0
-        let ingest_eps = if ingest_ms > 0.0 { (events.to_f64() * 1000.0) / ingest_ms } else { 0.0 }
+    }
+    if !batch.is_empty() {
+        let _ = store.ingest_batch(batch.view_of(), now_ms, false)?
+        batch.clear()
+    }
+    let _ = store.drain(now_ms)?
+    let ingest_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+    let ingest_eps = if ingest_ms > 0.0 { (events.to_f64() * 1000.0) / ingest_ms } else { 0.0 }
+    let disk_b = store.disk_bytes()
+    let bpe = if events > 0u64 { disk_b.to_f64() / events.to_f64() } else { 0.0 }
 
-        // Benchmark DAU/WAU/MAU sketch query
-        let t_dau0 = std.sys.Clock.now()
-        let ov = bloodgauge.core.get_overview(30u64, now_ms, sip_key)?
-        let dau_ms = (std.sys.Clock.now() - t_dau0).to_f64() / 1_000_000.0
-        let dau_err = if ov.dau_exact > 0u64 {
-            let diff = if ov.dau_approx >= ov.dau_exact { ov.dau_approx - ov.dau_exact } else { ov.dau_exact - ov.dau_approx }
-            (diff.to_f64() * 100.0) / ov.dau_exact.to_f64()
-        } else {
-            0.0
-        }
+    let fe = bloodgauge.core.FlagEngine.new(sip_key)?
+    fe.put_cached(bloodgauge.core.FeatureFlag {
+        flag_key: "new_checkout",
+        enabled: true,
+        rollout_pct: 50u64,
+        filters_json: "[{\"key\":\"plan\",\"op\":\"equals\",\"value\":\"pro\"}]",
+        payload_json: "{\"variant\":\"b\"}",
+        updated_at: now_ms,
+    })
+    let eval_ns = Vec.with_capacity<u64>(1000u64)
+    for i in 0..1000 {
+        let ctx = bloodgauge.core.FlagEvalContext { distinct_id: "user_${i}", props_json: "{\"plan\":\"pro\"}" }
+        let tf0 = std.sys.Clock.now()
+        let _ = fe.eval_cached_json(ctx)
+        eval_ns.push(std.sys.Clock.now() - tf0)
+    }
+    eval_ns.sort()
+    let p95_ns = if eval_ns.len() >= 950u64 { eval_ns[949] } else { 0u64 }
 
-        // Benchmark 4-step funnel query
-        let fr = bloodgauge.core.run_funnel(["signup", "onboarding", "activate", "upgrade"], 30u64, 24u64, now_ms, sip_key)?
-        let s1 = if fr.steps.len() > 0u64 { fr.steps[0].count } else { 0u64 }
-        let s2 = if fr.steps.len() > 1u64 { fr.steps[1].count } else { 0u64 }
-        let s3 = if fr.steps.len() > 2u64 { fr.steps[2].count } else { 0u64 }
-        let s4 = if fr.steps.len() > 3u64 { fr.steps[3].count } else { 0u64 }
-
-        // Benchmark 4-week cohort retention
-        let rr = bloodgauge.core.get_retention("signup", "activate", 4u64, "week", now_ms, sip_key)?
-
-        // Benchmark cached feature flag evaluation (1,000 evals, report p95 in microseconds)
-        let fe = bloodgauge.core.FlagEngine.new(sip_key)?
-        let flag = bloodgauge.core.FeatureFlag {
-            flag_key: "new_checkout",
-            enabled: true,
-            rollout_pct: 50u64,
-            filters_json: "[{\"key\":\"plan\",\"op\":\"equals\",\"value\":\"pro\"}]",
-            payload_json: "{\"variant\":\"b\"}",
-            updated_at: now_ms,
-        }
-        fe.put_cached(flag.clone())
-        let eval_us = Vec.with_capacity<u64>(1000u64)
-        for i in 0..1000 {
-            let ctx = bloodgauge.core.FlagEvalContext { distinct_id: "user_${i}", props_json: "{\"plan\":\"pro\"}" }
-            let tf0 = std.sys.Clock.now()
-            let _ = fe.eval_cached_json(ctx)
-            eval_us.push(std.sys.Clock.now() - tf0)
-        }
-        eval_us.sort()
-        let p95_ns = if eval_us.len() >= 950u64 { eval_us[949] } else { 0u64 }
-        let flag_p95_us = p95_ns.to_f64() / 1000.0
-
-        // Use Fs.stat instead of Fs.read so measuring db_bytes does not load the whole DB into RAM.
-        let db_size = match (try std.sys.Fs.stat(db_path)) {
-            .Ok(st) => st.len,
-            .Err(_) => 0u64,
-        }
-        BenchReport {
-            events: events,
-            users: users,
-            seed: seed,
-            ingest_ms: ingest_ms,
-            ingest_eps: ingest_eps,
-            funnel_ms: fr.query_ms,
-            funnel_step1: s1,
-            funnel_step2: s2,
-            funnel_step3: s3,
-            funnel_step4: s4,
-            retention_ms: rr.query_ms,
-            dau_ms: dau_ms,
-            dau_approx: ov.dau_approx,
-            dau_exact: ov.dau_exact,
-            dau_error_pct: dau_err,
-            flag_eval_p95_us: flag_p95_us,
-            db_bytes: db_size,
-        }
+    BenchReport {
+        events: events,
+        users: users,
+        seed: seed,
+        ingest_ms: ingest_ms,
+        ingest_eps: ingest_eps,
+        part_count: store.parts.len(),
+        disk_bytes: disk_b,
+        bytes_per_event: bpe,
+        flag_eval_p95_us: p95_ns.to_f64() / 1000.0,
     }
 }
 
 pub fn format_markdown(r: BenchReport) -> str {
-    "| Metric | Measured Value |\n|---|---|\n| Events ingested | ${r.events} |\n| Unique users | ${r.users} |\n| Ingest throughput | ${r.ingest_eps.round().to_u64()} events/sec (${r.ingest_ms.round().to_u64()} ms) |\n| DAU/WAU/MAU sketch query (30d) | ${r.dau_ms} ms (approx ${r.dau_approx} vs exact ${r.dau_exact}, error ${r.dau_error_pct}%) |\n| 4-step funnel query | ${r.funnel_ms} ms (${r.funnel_step1} -> ${r.funnel_step2} -> ${r.funnel_step3} -> ${r.funnel_step4}) |\n| 4-week retention query | ${r.retention_ms} ms |\n| Feature flag eval p95 | ${r.flag_eval_p95_us} us |\n| SQLite DB size | ${r.db_bytes} bytes |\n"
+    "| Metric | Measured Value |\n|---|---|\n| Events ingested | ${r.events} |\n| Unique users | ${r.users} |\n| Ingest throughput | ${r.ingest_eps.round().to_u64()} events/sec (${r.ingest_ms.round().to_u64()} ms) |\n| Immutable partitions | ${r.part_count} |\n| Columnar disk size | ${r.disk_bytes} bytes (${r.bytes_per_event} B/event) |\n| Feature flag eval p95 | ${r.flag_eval_p95_us} us |\n"
 }

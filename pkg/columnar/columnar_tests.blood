@@ -1,0 +1,246 @@
+namespace bloodgauge.columnar
+
+test "wal: CRC32C framing, replay, and torn tail recovery" {
+    let buf = std.bytes.Bytes.new()
+    let p = std.bytes.Bytes.new()
+    encode_wal_event_payload(mut p, 1i64, 1700000000000i64, 42u64, "u1", "signup", "alice", "{}")
+    encode_wal_frame(mut buf, p.view_of())
+    let first_end = buf.len()
+
+    encode_wal_merge_payload(mut p, 42u64, 7u64)
+    encode_wal_frame(mut buf, p.view_of())
+    let second_end = buf.len()
+
+    // Corrupt a torn tail appended after frame 2
+    buf.push_u32_le(WAL_MAGIC)
+    buf.push_u32_le(99u32)
+    buf.push_byte(0xAAu8)
+
+    let rep = replay_wal_bytes(buf.view_of())
+    assert(rep.records.len() == 2u64)
+    assert(rep.truncated_tail)
+    assert(rep.valid_offset == second_end)
+    assert(first_end < second_end)
+
+    // Flip one byte inside frame 2 payload -> stops cleanly at first_end
+    let bad = buf.view_of().to_vec()
+    bad[first_end + 12u64] = bad[first_end + 12u64] ^ 0xFFu8
+    let rep2 = replay_wal_bytes(bad.view_of())
+    assert(rep2.records.len() == 1u64)
+    assert(rep2.truncated_tail)
+    assert(rep2.valid_offset == first_end)
+}
+
+test "dict: roundtrip u16 codes with SecureMap" {
+    let sip_key = std.crypto.SipKey.from_bytes([1u8; 16])
+    let enc = DictEncoder.new(sip_key)
+    let codes = Vec.new<u32>()
+    codes.push(enc.intern(""))
+    codes.push(enc.intern("signup"))
+    codes.push(enc.intern("purchase"))
+    codes.push(enc.intern("signup"))
+    let raw = encode_dict_column(enc, codes.view_of())
+    let dec = decode_dict_column(raw.view_of()) catch { _ => { assert(false); return } }
+    assert(dec.get(0u64) == "")
+    assert(dec.get(1u64) == "signup")
+    assert(dec.get(2u64) == "purchase")
+    assert(dec.get(3u64) == "signup")
+}
+
+test "store: per-property columns, set/set_once merge, persisted bloom, merge, tombstone, reopen" {
+    let sip_key = std.crypto.SipKey.from_bytes([7u8; 16])
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.r#test.TempDir.with_prefix("bg-col-test-")? }
+    defer { let _ = try { provide { std.sys.SystemFs } { dir.close()? } } }
+    let now_ms = 1767182400000i64
+    let cfg = StoreConfig {
+        part_flush_rows: 3u64,
+        part_flush_interval_ms: 60_000i64,
+        wal_sync_interval_ms: 1_000i64,
+        dedup_ring_cap: 16u64,
+        max_mem_rows: 100u64,
+        zstd_level: 1,
+    }
+
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        let store = ProjectStore.open(dir.path(), "default", cfg, now_ms, sip_key)?
+        let batch: Vec<RawEvent> = [
+            RawEvent { event_uuid: "e1", event_name: "signup", distinct_id: "anon_1", anon_distinct_id: "", ts_ms: now_ms - 3000i64, props_json: "{\"plan\":\"pro\",\"country\":\"US\"}", set_json: "{\"role\":\"dev\"}", set_once_json: "{\"signup_src\":\"organic\"}" },
+            RawEvent { event_uuid: "e2", event_name: "onboarding", distinct_id: "user_1", anon_distinct_id: "anon_1", ts_ms: now_ms - 2000i64, props_json: "{\"plan\":\"pro\",\"$$browser\":\"Chrome\"}", set_json: "{\"plan\":\"pro\"}", set_once_json: "{\"signup_src\":\"paid\"}" },
+            RawEvent { event_uuid: "e1", event_name: "signup", distinct_id: "anon_1", anon_distinct_id: "", ts_ms: now_ms - 3000i64, props_json: "{\"plan\":\"pro\"}", set_json: "{}", set_once_json: "{}" },
+            RawEvent { event_uuid: "e3", event_name: "pageview", distinct_id: "bob", anon_distinct_id: "", ts_ms: now_ms - 1000i64, props_json: "{\"country\":\"DE\"}", set_json: "{}", set_once_json: "{}" },
+        ]
+        let r = store.ingest_batch(batch.view_of(), now_ms, true)?
+        assert(r.accepted == 3u64)
+        assert(r.deduped == 1u64)
+        assert(r.part_flushed)
+        assert(store.parts.len() == 1u64)
+        assert(store.parts[0].max_seq_id == 3i64)
+        assert(store.parts[0].uuid_bloom.len() == BLOOM_BYTES)
+
+        // Single-property columnar read without decoding other columns (P0-2)
+        let plan_col = read_part_prop_column(store.parts[0].path, "plan")?
+        assert(plan_col.is_some())
+
+        // Person merge + $set / $set_once accumulation (P0-4)
+        let p_anon = store.people.canonical_readonly(store.people.distinct_to_person.get_cloned_str("anon_1") ?? 0u64)
+        let p_user = store.people.canonical_readonly(store.people.distinct_to_person.get_cloned_str("user_1") ?? 0u64)
+        assert(p_anon > 0u64 && p_anon == p_user)
+        let u_props = store.get_person_props("user_1")
+        assert(u_props.contains("pro"))
+        assert(u_props.contains("organic"))
+        assert(!u_props.contains("paid"))
+
+        // Update user_1 with a second $set and verify previous keys remain
+        let upd: Vec<RawEvent> = [
+            RawEvent { event_uuid: "e4", event_name: "upgrade", distinct_id: "user_1", anon_distinct_id: "", ts_ms: now_ms, props_json: "{\"plan\":\"enterprise\"}", set_json: "{\"plan\":\"enterprise\",\"company\":\"Acme\"}", set_once_json: "{}" },
+        ]
+        let _ = store.ingest_batch(upd.view_of(), now_ms + 50i64, true)?
+        let u_props2 = store.get_person_props("user_1")
+        assert(u_props2.contains("enterprise"))
+        assert(u_props2.contains("Acme"))
+        assert(u_props2.contains("organic"))
+
+        // Partition summary Roaring bitmap + HLL check
+        let sum = read_part_summary(store.parts[0].path, sip_key)?
+        assert(sum.hll_all.estimate() >= 1.5)
+        assert((sum.event_counts.get_cloned_str("signup") ?? 0u64) == 1u64)
+
+        // Tombstone user_1 -> immediately hidden from reads
+        let _ = store.tombstone_person(p_user, now_ms + 100i64)?
+        let visible = store.query_recent_events("", 0u64, 10u64)?
+        assert(visible.len() == 1u64)
+        assert(visible[0].distinct_id == "bob")
+
+        // Reopen store from disk and verify persisted Bloom filter + exact max_seq_id + properties
+        let reopened = ProjectStore.open(dir.path(), "default", cfg, now_ms + 200i64, sip_key)?
+        assert(reopened.parts.len() == 1u64)
+        assert(reopened.parts[0].max_seq_id == 3i64)
+        assert(reopened.parts[0].uuid_bloom.len() == BLOOM_BYTES)
+        assert(bloom_might_contain(reopened.parts[0].uuid_bloom.view_of(), "e1"))
+        assert(!bloom_might_contain(reopened.parts[0].uuid_bloom.view_of(), "definitely_not_here"))
+        let visible2 = reopened.query_recent_events("", 0u64, 10u64)?
+        assert(visible2.len() == 1u64)
+        assert(visible2[0].distinct_id == "bob")
+        ()
+    }
+}
+
+test "store: crash-window un-truncated WAL alongside flushed partition does not duplicate rows" {
+    let sip_key = std.crypto.SipKey.from_bytes([13u8; 16])
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.r#test.TempDir.with_prefix("bg-col-crashwin-")? }
+    defer { let _ = try { provide { std.sys.SystemFs } { dir.close()? } } }
+    let now_ms = 1767182400000i64
+    let cfg = StoreConfig {
+        part_flush_rows: 100u64,
+        part_flush_interval_ms: 60_000i64,
+        wal_sync_interval_ms: 1_000i64,
+        dedup_ring_cap: 64u64,
+        max_mem_rows: 100u64,
+        zstd_level: 1,
+    }
+
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        let store = ProjectStore.open(dir.path(), "cw", cfg, now_ms, sip_key)?
+        let evs: Vec<RawEvent> = [
+            RawEvent { event_uuid: "cw1", event_name: "signup", distinct_id: "u1", anon_distinct_id: "", ts_ms: now_ms, props_json: "{\"p\":1}", set_json: "{}", set_once_json: "{}" },
+            RawEvent { event_uuid: "cw2", event_name: "click", distinct_id: "u2", anon_distinct_id: "", ts_ms: now_ms + 10i64, props_json: "{\"p\":2}", set_json: "{}", set_once_json: "{}" },
+        ]
+        let _ = store.ingest_batch(evs.view_of(), now_ms, true)?
+        // Simulate SIGKILL right after write_partition succeeds and BEFORE wal.truncate_clean runs
+        let _ = write_partition(store.parts_dir, store.next_part_id, store.mem_rows.view_of(), sip_key)?
+
+        let reopened = ProjectStore.open(dir.path(), "cw", cfg, now_ms + 100i64, sip_key)?
+        assert(reopened.parts.len() == 1u64)
+        assert(reopened.mem_rows.is_empty())
+        assert(reopened.total_events() == 2u64)
+        let rows = reopened.query_recent_events("", 0u64, 20u64)?
+        assert(rows.len() == 2u64)
+        ()
+    }
+}
+
+test "verify: model-check WAL durability, dedup, merge consistency, and tombstone visibility" {
+    let sip_key = std.crypto.SipKey.from_bytes([19u8; 16])
+    let dir = provide { std.sys.SystemEnv, std.sys.SystemFs } { std.r#test.TempDir.with_prefix("bg-col-verify-")? }
+    defer { let _ = try { provide { std.sys.SystemFs } { dir.close()? } } }
+    let now_ms = 1767182400000i64
+
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        verify.property(verify.TrialOptions { trials: 16, seed: 101, name: "columnar-wal-dedup-merge-tombstone" }) { tape =>
+            let trial_id = tape.pick_any() % 1_000_000u64
+            let proj = "t_${trial_id}"
+            let cfg = StoreConfig {
+                part_flush_rows: 5u64,
+                part_flush_interval_ms: 60_000i64,
+                wal_sync_interval_ms: 1_000i64,
+                dedup_ring_cap: 64u64,
+                max_mem_rows: 100u64,
+                zstd_level: 1,
+            }
+            let st = ProjectStore.open(dir.path(), proj, cfg, now_ms, sip_key) catch { _ => return false }
+            let seen_uuids = Set.new<str>()
+            let ok = true
+            let steps = (tape.pick_any() % 12u64) + 1u64
+            for s in 0..steps {
+                let op = tape.pick_any() % 4u64
+                if op == 0u64 || op == 1u64 {
+                    let uid = "u_${trial_id}_${tape.pick_any() % 4u64}"
+                    let did = "p_${tape.pick_any() % 3u64}"
+                    let ev = RawEvent {
+                        event_uuid: uid.clone(),
+                        event_name: "click",
+                        distinct_id: did,
+                        anon_distinct_id: "",
+                        ts_ms: now_ms + s.to_i64(),
+                        props_json: "{\"k\":\"v\"}",
+                        set_json: "{\"s\":${s}}",
+                        set_once_json: "{\"first\":${s}}",
+                    }
+                    let was_dup = seen_uuids.contains(uid)
+                    let fr = st.ingest_batch([ev], now_ms + s.to_i64(), false) catch { _ => { ok = false; break } }
+                    if was_dup && fr.deduped != 1u64 { ok = false; break }
+                    if !was_dup && fr.accepted != 1u64 { ok = false; break }
+                    let _ = seen_uuids.insert(uid)
+                } else if op == 2u64 {
+                    let a = "p_${tape.pick_any() % 3u64}"
+                    let b = "p_${tape.pick_any() % 3u64}"
+                    let ev = RawEvent {
+                        event_uuid: "m_${trial_id}_${s}",
+                        event_name: "$$identify",
+                        distinct_id: b.clone(),
+                        anon_distinct_id: a.clone(),
+                        ts_ms: now_ms + s.to_i64(),
+                        props_json: "{}",
+                        set_json: "{}",
+                        set_once_json: "{}",
+                    }
+                    let _ = st.ingest_batch([ev], now_ms + s.to_i64(), false) catch { _ => { ok = false; break } }
+                    let pa = st.people.canonical_readonly(st.people.distinct_to_person.get_cloned_str(a) ?? 0u64)
+                    let pb = st.people.canonical_readonly(st.people.distinct_to_person.get_cloned_str(b) ?? 0u64)
+                    if pa == 0u64 || pa != pb { ok = false; break }
+                } else {
+                    let victim = "p_${tape.pick_any() % 3u64}"
+                    if st.people.distinct_to_person.get_cloned_str(victim) is .Some(pid) {
+                        let _ = st.tombstone_person(pid, now_ms + s.to_i64()) catch { _ => { ok = false; break } }
+                    }
+                }
+            }
+            if !ok { return false }
+            let rows = st.query_recent_events("", 0u64, 100u64) catch { _ => return false }
+            for r in rows {
+                if st.people.is_tombstoned(r.person_id) {
+                    return false
+                }
+            }
+            let _ = st.drain(now_ms + 500i64) catch { _ => return false }
+            let reopened = ProjectStore.open(dir.path(), proj, cfg, now_ms + 600i64, sip_key) catch { _ => return false }
+            let rows2 = reopened.query_recent_events("", 0u64, 100u64) catch { _ => return false }
+            for r in rows2 {
+                if reopened.people.is_tombstoned(r.person_id) {
+                    return false
+                }
+            }
+            rows.len() == rows2.len()
+        }
+    }
+}

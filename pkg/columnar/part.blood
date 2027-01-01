@@ -1,0 +1,679 @@
+namespace bloodgauge.columnar
+
+/// Partition file magic: "BGP1" (0x42, 0x47, 0x50, 0x31).
+pub const PART_MAGIC: u32 = 0x31504742u32
+pub const PART_VERSION: u32 = 2u32
+pub const PART_BLOCK_COUNT: u64 = 9u64
+pub const PART_HEADER_LEN: u64 = 196u64
+pub const PART_MAX_BLOCK_BYTES: u64 = 67_108_864u64
+pub const HLL_PRECISION: u8 = 14u8
+pub const HLL_SEED: u64 = 0xB100D6A06E000002u64
+
+pub const BLK_SEQ: u64 = 0u64
+pub const BLK_TS: u64 = 1u64
+pub const BLK_PERSON: u64 = 2u64
+pub const BLK_UUID: u64 = 3u64
+pub const BLK_EVENT: u64 = 4u64
+pub const BLK_DISTINCT: u64 = 5u64
+pub const BLK_PROPS: u64 = 6u64
+pub const BLK_SUMMARY: u64 = 7u64
+pub const BLK_BLOOM: u64 = 8u64
+
+/// Decoded partition header with exact max_seq_id and 9-block directory.
+pub struct PartHeader {
+    pub part_id: u64
+    pub row_count: u64
+    pub min_ts_ms: i64
+    pub max_ts_ms: i64
+    pub max_seq_id: i64
+    pub block_offs: Vec<u64>
+    pub block_lens: Vec<u64>
+}
+
+/// Summary indexes stored inside every immutable partition.
+pub struct PartSummary {
+    pub hll_all: sketch.HyperLogLog
+    pub event_counts: std.SecureMap<str, u64>
+    pub event_bitmaps: std.SecureMap<str, bitmap.Roaring>
+}
+
+priv fn skip_ws(b: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < b.len {
+        let c = b[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn json_val_end(b: [u8], pos: u64) -> Option<u64> {
+    let i = skip_ws(b, pos)
+    if i >= b.len { return .None }
+    let first = b[i]
+    if first == 34u8 {
+        i += 1u64
+        while i < b.len {
+            let c = b[i]
+            if c == 92u8 {
+                i += 2u64
+            } else if c == 34u8 {
+                return .Some(i + 1u64)
+            } else {
+                i += 1u64
+            }
+        }
+        return .None
+    }
+    if first == 123u8 || first == 91u8 {
+        let depth = 0i64
+        let in_str = false
+        while i < b.len {
+            let c = b[i]
+            if in_str {
+                if c == 92u8 {
+                    i += 2u64
+                    continue
+                }
+                if c == 34u8 {
+                    in_str = false
+                }
+            } else {
+                if c == 34u8 {
+                    in_str = true
+                } else if c == 123u8 || c == 91u8 {
+                    depth += 1i64
+                } else if c == 125u8 || c == 93u8 {
+                    depth -= 1i64
+                    if depth == 0i64 {
+                        return .Some(i + 1u64)
+                    }
+                }
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    while i < b.len {
+        let c = b[i]
+        if c == 44u8 || c == 125u8 || c == 93u8 || c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .Some(i)
+}
+
+/// Parse top-level JSON object into a SipHash-protected map of key -> raw JSON value string.
+pub fn parse_top_level_props(json_str: str, sip_key: std.crypto.SipKey) -> std.SecureMap<str, str> {
+    let out = std.SecureMap.with_key<str, str>(sip_key)
+    let b = std.bytes.of_str(json_str)
+    let s = b.view_of()
+    let i = skip_ws(s, 0u64)
+    if i >= s.len || s[i] != 123u8 {
+        return out
+    }
+    i += 1u64
+    while i < s.len {
+        i = skip_ws(s, i)
+        if i >= s.len || s[i] == 125u8 { break }
+        if s[i] != 34u8 { break }
+        let ke = match json_val_end(s, i) { .Some(v) => v, .None => break }
+        let k_raw = std.text.from_utf8_slice(s[i..ke]) catch { _ => break }
+        let key = std.json.decode<str>(k_raw) catch { _ => break }
+        i = skip_ws(s, ke)
+        if i >= s.len || s[i] != 58u8 { break }
+        i = skip_ws(s, i + 1u64)
+        let ve = match json_val_end(s, i) { .Some(v) => v, .None => break }
+        let val = std.text.from_utf8_slice(s[i..ve]) catch { _ => break }
+        out.insert(move key, move val)
+        i = skip_ws(s, ve)
+        if i < s.len && s[i] == 44u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// Fast zero-alloc key unquoter for top-level JSON property names without backslash escapes.
+priv fn fast_unquote_key(s: [u8]) -> str {
+    if s.len >= 2u64 && s[0] == 34u8 && s[s.len - 1u64] == 34u8 {
+        let inner = s[1..(s.len - 1u64)]
+        let has_esc = false
+        for i in 0..inner.len {
+            if inner[i] == 92u8 {
+                has_esc = true
+                break
+            }
+        }
+        if !has_esc {
+            return std.text.from_utf8_slice(inner) catch { _ => "" }
+        }
+    }
+    let raw = std.text.from_utf8_slice(s) catch { _ => return "" }
+    std.json.decode<str>(raw) catch { _ => "" }
+}
+
+/// Encode top-level event properties as per-property dictionary-encoded columnar blocks.
+/// Layout inside BLK_PROPS (before zstd compression):
+///   [n_props: u32 LE]
+///   for each property:
+///     [key_len: u32 LE][key_bytes][col_len: u32 LE][encoded_dict_column_bytes]
+priv fn encode_per_property_columns(rows: [MemRow], sip_key: std.crypto.SipKey) -> Vec<u8> {
+    let n = rows.len
+    let key_to_idx = std.SecureMap.with_key<str, u64>(sip_key)
+    let prop_keys = Vec.new<str>()
+    let prop_dicts = Vec.new<DictEncoder>()
+    let prop_codes = Vec.new<Vec<u32>>()
+
+    for r_idx in 0..n {
+        let pj = rows[r_idx].props_json
+        if pj.is_empty() || pj == "{}" {
+            continue
+        }
+        let b = std.bytes.of_str(pj)
+        let s = b.view_of()
+        let i = skip_ws(s, 0u64)
+        if i >= s.len || s[i] != 123u8 { continue }
+        i += 1u64
+        while i < s.len {
+            i = skip_ws(s, i)
+            if i >= s.len || s[i] == 125u8 { break }
+            if s[i] != 34u8 { break }
+            let ke = match json_val_end(s, i) { .Some(v) => v, .None => break }
+            let key = fast_unquote_key(s[i..ke])
+            i = skip_ws(s, ke)
+            if i >= s.len || s[i] != 58u8 { break }
+            i = skip_ws(s, i + 1u64)
+            let ve = match json_val_end(s, i) { .Some(v) => v, .None => break }
+            let raw_val = std.text.from_utf8_slice(s[i..ve]) catch { _ => break }
+            if !key.is_empty() {
+                let idx = match key_to_idx.get_cloned_str(key) {
+                    .Some(existing) => existing,
+                    .None => {
+                        let new_idx = prop_keys.len()
+                        let owned_k = key.clone()
+                        key_to_idx.insert(owned_k.clone(), new_idx)
+                        prop_keys.push(owned_k)
+                        prop_dicts.push(DictEncoder.new(sip_key))
+                        prop_codes.push(Vec.filled<u32>(n, 0u32))
+                        new_idx
+                    },
+                }
+                let code = prop_dicts[idx].intern(raw_val)
+                prop_codes[idx][r_idx] = code
+            }
+            i = skip_ws(s, ve)
+            if i < s.len && s[i] == 44u8 {
+                i += 1u64
+            } else {
+                break
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(64u64 + prop_keys.len() * 64u64)
+    out.push_u32_le(prop_keys.len().to_u32())
+    for ki in 0..prop_keys.len() {
+        let k = prop_keys[ki]
+        let enc_bytes = encode_dict_column(prop_dicts[ki], prop_codes[ki].view_of())
+        push_lp_str(mut out, k)
+        out.push_u32_le(enc_bytes.len().to_u32())
+        if enc_bytes.len() > 0u64 {
+            out.push_bytes(enc_bytes.view_of())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decoded per-property columnar set for reconstructing props_json or fast column reads.
+pub struct DecodedPropCols {
+    pub keys: Vec<str>
+    pub cols: Vec<DecodedDictColumn>
+}
+
+pub fn decode_per_property_columns(b: [u8]) -> DecodedPropCols fails { ColError } {
+    if b.len < 4u64 {
+        fail ColError.Corrupt { msg: "truncated per-property block header" }
+    }
+    let n_props = read_u32_le(b, 0u64).to_u64()
+    let pos = 4u64
+    let keys = Vec.with_capacity<str>(n_props)
+    let cols = Vec.with_capacity<DecodedDictColumn>(n_props)
+    for _i in 0..n_props {
+        let (k, p1) = read_lp_str(b, pos)?
+        if p1 + 4u64 > b.len {
+            fail ColError.Corrupt { msg: "truncated property column length" }
+        }
+        let clen = read_u32_le(b, p1).to_u64()
+        let start = p1 + 4u64
+        let end = start + clen
+        if end > b.len {
+            fail ColError.Corrupt { msg: "truncated property column payload" }
+        }
+        let col = decode_dict_column(b[start..end])?
+        keys.push(k)
+        cols.push(move col)
+        pos = end
+    }
+    DecodedPropCols { keys: keys, cols: cols }
+}
+
+/// Reconstruct JSON object for row `row_idx` from decoded per-property columns.
+pub fn reconstruct_props_json(pc: DecodedPropCols, row_idx: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let first = true
+    for i in 0..pc.keys.len() {
+        let code = pc.cols[i].codes[row_idx]
+        if code == 0u32 {
+            continue
+        }
+        let raw_val = pc.cols[i].get(row_idx)
+        if raw_val.is_empty() {
+            continue
+        }
+        if !first {
+            out.push_byte(44u8)
+        }
+        first = false
+        std.json.push_str_with(mut out, pc.keys[i], std.json.PutStrOptions {})
+        out.push_byte(58u8)
+        out.push_str(raw_val)
+    }
+    out.push_byte(125u8)
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Read a single property column directly without decoding other properties (used by HogQL/Insights).
+pub fn read_part_prop_column(path: str, prop_key: str) -> Option<DecodedDictColumn> needs { std.sys.Fs } fails { ColError } {
+    let hdr = read_part_header(path)?
+    let raw = read_part_block(path, hdr, BLK_PROPS)?
+    let b = raw.view_of()
+    if b.len < 4u64 { return .None }
+    let n_props = read_u32_le(b, 0u64).to_u64()
+    let pos = 4u64
+    for _i in 0..n_props {
+        let (k, p1) = read_lp_str(b, pos)?
+        if p1 + 4u64 > b.len { return .None }
+        let clen = read_u32_le(b, p1).to_u64()
+        let start = p1 + 4u64
+        let end = start + clen
+        if end > b.len { return .None }
+        if k == prop_key {
+            return .Some(decode_dict_column(b[start..end])?)
+        }
+        pos = end
+    }
+    .None
+}
+
+priv fn encode_summary(rows: [MemRow], sip_key: std.crypto.SipKey) -> Vec<u8> {
+    let hll = sketch.HyperLogLog.new(HLL_PRECISION, HLL_SEED) catch {
+        _ => sketch.HyperLogLog.new(12u8, HLL_SEED) catch {
+            _ => return []
+        }
+    }
+    let counts = std.SecureMap.with_key<str, u64>(sip_key)
+    let bms = std.SecureMap.with_key<str, bitmap.Roaring>(sip_key)
+    for i in 0..rows.len {
+        let r = rows[i]
+        hll.add_u64(r.person_id)
+        let cur = counts.get_cloned_str(r.event_name) ?? 0u64
+        counts.insert(r.event_name.clone(), cur + 1u64)
+        if !bms.contains_str(r.event_name) {
+            bms.insert(r.event_name.clone(), bitmap.Roaring.new())
+        }
+        if bms.index_of_str_opt(r.event_name) is .Some(bidx) {
+            bms.with_value_mut(bidx) { bm =>
+                let _ = bm.insert(r.person_id.to_u32())
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let hll_bytes = hll.to_bytes()
+    out.push_u32_le(hll_bytes.len().to_u32())
+    out.push_bytes(hll_bytes.view_of())
+    out.push_u32_le(counts.len().to_u32())
+    let _ = counts.for_each { ev_name, cnt =>
+        push_lp_str(mut out, ev_name)
+        out.push_u64_le(cnt)
+        let bm = bms.get_cloned_str(ev_name) ?? bitmap.Roaring.new()
+        let _ = bm.run_optimize()
+        let bm_bytes = bm.encode_portable()
+        out.push_u32_le(bm_bytes.len().to_u32())
+        out.push_bytes(bm_bytes.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Write an immutable per-property dictionary-encoded, zstd-compressed columnar partition atomically.
+pub fn write_partition(parts_dir: str, part_id: u64, rows: [MemRow], sip_key: std.crypto.SipKey) -> PartMeta needs { std.sys.Fs } fails { ColError } {
+    if rows.len == 0u64 {
+        fail ColError.BadInput { msg: "cannot write empty partition" }
+    }
+    let min_ts = rows[0].ts_ms
+    let max_ts = rows[0].ts_ms
+    let max_seq = rows[0].seq_id
+    for i in 1..rows.len {
+        let t = rows[i].ts_ms
+        if t < min_ts { min_ts = t }
+        if t > max_ts { max_ts = t }
+        if rows[i].seq_id > max_seq { max_seq = rows[i].seq_id }
+    }
+
+    let seq_buf = std.bytes.Bytes.with_capacity(rows.len * 8u64)
+    let ts_buf = std.bytes.Bytes.with_capacity(rows.len * 8u64)
+    let pid_buf = std.bytes.Bytes.with_capacity(rows.len * 8u64)
+    let uuid_buf = std.bytes.Bytes.with_capacity(rows.len * 24u64)
+
+    let ev_dict = DictEncoder.new(sip_key)
+    let did_dict = DictEncoder.new(sip_key)
+    let ev_codes = Vec.with_capacity<u32>(rows.len)
+    let did_codes = Vec.with_capacity<u32>(rows.len)
+    let bloom = bloom_new()
+
+    for i in 0..rows.len {
+        let r = rows[i]
+        seq_buf.push_u64_le(r.seq_id.to_u64())
+        let delta = (r.ts_ms - min_ts).to_u64()
+        ts_buf.push_u64_le(delta)
+        pid_buf.push_u64_le(r.person_id)
+        push_lp_str(mut uuid_buf, r.event_uuid)
+        bloom_insert(mut bloom, r.event_uuid)
+        ev_codes.push(ev_dict.intern(r.event_name))
+        did_codes.push(did_dict.intern(r.distinct_id))
+    }
+
+    let raw_blocks: Vec<Vec<u8>> = [
+        std.bytes.Bytes.into_vec(move seq_buf),
+        std.bytes.Bytes.into_vec(move ts_buf),
+        std.bytes.Bytes.into_vec(move pid_buf),
+        std.bytes.Bytes.into_vec(move uuid_buf),
+        encode_dict_column(ev_dict, ev_codes.view_of()),
+        encode_dict_column(did_dict, did_codes.view_of()),
+        encode_per_property_columns(rows, sip_key),
+        encode_summary(rows, sip_key),
+        bloom.clone(),
+    ]
+
+    let comp_blocks = Vec.with_capacity<Vec<u8>>(PART_BLOCK_COUNT)
+    for i in 0..PART_BLOCK_COUNT {
+        let c = std.compress.zstd.compress(raw_blocks[i].view_of())
+        comp_blocks.push(move c)
+    }
+
+    let hdr = std.bytes.Bytes.with_capacity(PART_HEADER_LEN)
+    hdr.push_u32_le(PART_MAGIC)
+    hdr.push_u32_le(PART_VERSION)
+    hdr.push_u64_le(part_id)
+    hdr.push_u64_le(rows.len)
+    hdr.push_u64_le(min_ts.to_u64())
+    hdr.push_u64_le(max_ts.to_u64())
+    hdr.push_u64_le(max_seq.to_u64())
+    let cur_off = PART_HEADER_LEN
+    for i in 0..PART_BLOCK_COUNT {
+        let blen = comp_blocks[i].len()
+        hdr.push_u64_le(cur_off)
+        hdr.push_u64_le(blen)
+        cur_off += blen
+    }
+    let crc = std.hash.crc32c(hdr.view_of())
+    hdr.push_u32_le(crc)
+
+    let total_len = cur_off
+    let final_path = std.path.join(parts_dir, "p_${part_id}.bgpart")
+    let tmp_path = std.path.join(parts_dir, "p_${part_id}.bgpart.tmp")
+
+    let fd = std.sys.Fs.open(tmp_path, std.sys.OpenHow.ReadWriteCreateTrunc) catch {
+        _ => fail ColError.Io { msg: "failed to create temp partition file" }
+    }
+    let write_res = try {
+        std.sys.Fs.write_all(fd, hdr.view_of()) catch {
+            _ => fail ColError.Io { msg: "failed to write partition header" }
+        }
+        for i in 0..PART_BLOCK_COUNT {
+            let bl = comp_blocks[i].view_of()
+            if bl.len > 0u64 {
+                std.sys.Fs.write_all(fd, bl) catch {
+                    _ => fail ColError.Io { msg: "failed to write partition block" }
+                }
+            }
+        }
+        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered) catch {
+            _ => fail ColError.Io { msg: "failed to fsync partition file" }
+        }
+        ()
+    }
+    let _ = try std.sys.Fs.close(move fd)
+    match write_res {
+        .Ok(_) => {},
+        .Err(e) => {
+            let _ = try std.sys.Fs.remove(tmp_path)
+            fail e
+        },
+    }
+    std.sys.Fs.rename(tmp_path, final_path) catch {
+        _ => fail ColError.Io { msg: "failed to rename partition file into place" }
+    }
+    PartMeta {
+        part_id: part_id,
+        path: final_path,
+        row_count: rows.len,
+        min_ts_ms: min_ts,
+        max_ts_ms: max_ts,
+        max_seq_id: max_seq,
+        disk_bytes: total_len,
+        uuid_bloom: bloom,
+    }
+}
+
+/// Read and verify the 196-byte header of a partition file.
+pub fn read_part_header(path: str) -> PartHeader needs { std.sys.Fs } fails { ColError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch {
+        _ => fail ColError.Io { msg: "failed to open partition" }
+    }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let buf = std.bytes.Bytes.with_capacity(PART_HEADER_LEN)
+    let got = std.sys.Fs.read_at(fd, 0u64, PART_HEADER_LEN, mut buf) catch {
+        _ => fail ColError.Io { msg: "failed to read partition header" }
+    }
+    if got < PART_HEADER_LEN {
+        fail ColError.Corrupt { msg: "truncated partition header" }
+    }
+    let b = buf.view_of()
+    let magic = read_u32_le(b, 0u64)
+    if magic != PART_MAGIC {
+        fail ColError.Corrupt { msg: "bad partition magic" }
+    }
+    let ver = read_u32_le(b, 4u64)
+    if ver != PART_VERSION {
+        fail ColError.Corrupt { msg: "unsupported partition version" }
+    }
+    let expected_crc = read_u32_le(b, 192u64)
+    let actual_crc = std.hash.crc32c(b[0..192])
+    if actual_crc != expected_crc {
+        fail ColError.Corrupt { msg: "partition header CRC32C mismatch" }
+    }
+    let part_id = read_u64_le(b, 8u64)
+    let row_count = read_u64_le(b, 16u64)
+    let min_ts = read_i64_le(b, 24u64)
+    let max_ts = read_i64_le(b, 32u64)
+    let max_seq = read_i64_le(b, 40u64)
+    let offs = Vec.with_capacity<u64>(PART_BLOCK_COUNT)
+    let lens = Vec.with_capacity<u64>(PART_BLOCK_COUNT)
+    for i in 0..PART_BLOCK_COUNT {
+        let base = 48u64 + i * 16u64
+        offs.push(read_u64_le(b, base))
+        lens.push(read_u64_le(b, base + 8u64))
+    }
+    PartHeader {
+        part_id: part_id,
+        row_count: row_count,
+        min_ts_ms: min_ts,
+        max_ts_ms: max_ts,
+        max_seq_id: max_seq,
+        block_offs: offs,
+        block_lens: lens,
+    }
+}
+
+/// Read and decompress a single column block from a partition file.
+pub fn read_part_block(path: str, hdr: PartHeader, block_idx: u64) -> Vec<u8> needs { std.sys.Fs } fails { ColError } {
+    let off = hdr.block_offs[block_idx]
+    let blen = hdr.block_lens[block_idx]
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch {
+        _ => fail ColError.Io { msg: "failed to open partition for block read" }
+    }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let comp = std.bytes.Bytes.with_capacity(blen)
+    let got = std.sys.Fs.read_at(fd, off, blen, mut comp) catch {
+        _ => fail ColError.Io { msg: "failed to read partition block" }
+    }
+    if got != blen {
+        fail ColError.Corrupt { msg: "truncated partition block" }
+    }
+    std.compress.zstd.decompress(comp.view_of(), PART_MAX_BLOCK_BYTES) catch {
+        _ => fail ColError.Corrupt { msg: "failed to decompress partition block" }
+    }
+}
+
+/// Load the persisted per-partition Bloom filter from disk (P1-1).
+pub fn read_part_bloom(path: str, hdr: PartHeader) -> Vec<u8> needs { std.sys.Fs } {
+    read_part_block(path, hdr, BLK_BLOOM) catch { _ => [] }
+}
+
+/// Check if an event_uuid exists inside a partition's UUID column.
+pub fn part_contains_uuid(path: str, target_uuid: str) -> bool needs { std.sys.Fs } {
+    let hdr = read_part_header(path) catch { _ => return false }
+    let raw = read_part_block(path, hdr, BLK_UUID) catch { _ => return false }
+    let b = raw.view_of()
+    let pos = 0u64
+    for _i in 0..hdr.row_count {
+        let res = try read_lp_str(b, pos)
+        let .Ok((u, next_pos)) = res else { return false }
+        if u == target_uuid {
+            return true
+        }
+        pos = next_pos
+    }
+    false
+}
+
+/// Scan recent events from a partition, reconstructing props_json from per-property columns
+/// and honoring optional event_name, person_id, and GDPR tombstones.
+pub fn scan_part_events(
+    path: str,
+    filter_event: str,
+    filter_person: u64,
+    limit: u64,
+    people: PeopleStore,
+) -> Vec<StoredEvent> needs { std.sys.Fs } fails { ColError } {
+    let out = Vec.new<StoredEvent>()
+    if limit == 0u64 { return out }
+    let hdr = read_part_header(path)?
+    let n = hdr.row_count
+    if n == 0u64 { return out }
+
+    let seq_raw = read_part_block(path, hdr, BLK_SEQ)?
+    let ts_raw = read_part_block(path, hdr, BLK_TS)?
+    let pid_raw = read_part_block(path, hdr, BLK_PERSON)?
+    let uuid_raw = read_part_block(path, hdr, BLK_UUID)?
+    let ev_raw = read_part_block(path, hdr, BLK_EVENT)?
+    let did_raw = read_part_block(path, hdr, BLK_DISTINCT)?
+    let props_raw = read_part_block(path, hdr, BLK_PROPS)?
+
+    let ev_col = decode_dict_column(ev_raw.view_of())?
+    let did_col = decode_dict_column(did_raw.view_of())?
+    let prop_cols = decode_per_property_columns(props_raw.view_of())?
+
+    let uuids = Vec.with_capacity<str>(n)
+    let ub = uuid_raw.view_of()
+    let upos = 0u64
+    for _i in 0..n {
+        let (u, np) = read_lp_str(ub, upos)?
+        uuids.push(u)
+        upos = np
+    }
+
+    let sb = seq_raw.view_of()
+    let tb = ts_raw.view_of()
+    let pb = pid_raw.view_of()
+
+    let i = n
+    while i > 0u64 && out.len() < limit {
+        i -= 1u64
+        let raw_pid = read_u64_le(pb, i * 8u64)
+        let canon_pid = people.canonical_readonly(raw_pid)
+        if people.is_tombstoned(canon_pid) {
+            continue
+        }
+        if filter_person > 0u64 && canon_pid != people.canonical_readonly(filter_person) {
+            continue
+        }
+        let ev_name = ev_col.get(i)
+        if !filter_event.is_empty() && ev_name != filter_event {
+            continue
+        }
+        let seq_id = read_i64_le(sb, i * 8u64)
+        let ts_ms = hdr.min_ts_ms + read_u64_le(tb, i * 8u64).to_i64()
+        out.push(StoredEvent {
+            id: seq_id,
+            event_uuid: uuids[i].clone(),
+            event_name: ev_name,
+            person_id: canon_pid,
+            distinct_id: did_col.get(i),
+            ts_ms: ts_ms,
+            props_json: reconstruct_props_json(prop_cols, i),
+        })
+    }
+    out
+}
+
+/// Read partition summary indexes (HLL + event counts + Roaring bitmaps).
+pub fn read_part_summary(path: str, sip_key: std.crypto.SipKey) -> PartSummary needs { std.sys.Fs } fails { ColError } {
+    let hdr = read_part_header(path)?
+    let raw = read_part_block(path, hdr, BLK_SUMMARY)?
+    let b = raw.view_of()
+    if b.len < 8u64 {
+        fail ColError.Corrupt { msg: "truncated partition summary" }
+    }
+    let hll_len = read_u32_le(b, 0u64).to_u64()
+    let pos = 4u64
+    if pos + hll_len + 4u64 > b.len {
+        fail ColError.Corrupt { msg: "truncated HLL block" }
+    }
+    let hll = sketch.HyperLogLog.from_bytes(b[pos..(pos + hll_len)]) catch {
+        _ => fail ColError.Corrupt { msg: "corrupt HLL sketch" }
+    }
+    pos += hll_len
+    let n_ev = read_u32_le(b, pos).to_u64()
+    pos += 4u64
+    let counts = std.SecureMap.with_key<str, u64>(sip_key)
+    let bms = std.SecureMap.with_key<str, bitmap.Roaring>(sip_key)
+    for _i in 0..n_ev {
+        let (ev_name, p1) = read_lp_str(b, pos)?
+        if p1 + 12u64 > b.len {
+            fail ColError.Corrupt { msg: "truncated event summary entry" }
+        }
+        let cnt = read_u64_le(b, p1)
+        let bm_len = read_u32_le(b, p1 + 8u64).to_u64()
+        let bm_start = p1 + 12u64
+        let bm_end = bm_start + bm_len
+        if bm_end > b.len {
+            fail ColError.Corrupt { msg: "truncated bitmap bytes" }
+        }
+        let bm = bitmap.Roaring.decode_portable(b[bm_start..bm_end]) catch {
+            _ => fail ColError.Corrupt { msg: "corrupt Roaring bitmap" }
+        }
+        counts.insert(ev_name.clone(), cnt)
+        bms.insert(ev_name, move bm)
+        pos = bm_end
+    }
+    PartSummary { hll_all: hll, event_counts: counts, event_bitmaps: bms }
+}

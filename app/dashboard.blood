@@ -200,7 +200,7 @@ pre.code{background:var(--bg);border:1px solid var(--line);border-radius:8px;pad
 
     <section id="v-events" class="view">
       <header class="top">
-        <div><h1>Live Events &amp; Persons</h1><div class="sub">New events every 3 seconds, and recent person records</div></div>
+        <div><h1>Live Events &amp; Persons</h1><div class="sub">Real-time SSE tail and recent person records</div></div>
         <div class="row">
           <input id="ev-filter" placeholder="Filter event_name">
           <button class="btn" onclick="loadEvents()">Reload</button>
@@ -229,7 +229,7 @@ pre.code{background:var(--bg);border:1px solid var(--line);border-radius:8px;pad
           <input id="fl-key" placeholder="flag_key (e.g. new_checkout)">
           <label class="row" style="gap:6px"><input type="checkbox" id="fl-enabled" checked> Enabled</label>
           <label class="row" style="gap:6px">Rollout <input type="range" id="fl-pct" min="0" max="100" value="100" oninput="document.getElementById('fl-pct-v').textContent=this.value+'%'"><span id="fl-pct-v" class="mono">100%</span></label>
-          <input id="fl-filters" placeholder='Filters JSON (empty = keep, [] = none)' style="min-width:190px">
+          <input id="fl-filters" placeholder='Filters JSON (default [])' style="min-width:190px">
           <button class="btn btn-primary" onclick="saveFlag()">Save Flag</button>
         </div>
       </div>
@@ -262,7 +262,7 @@ pre.code{background:var(--bg);border:1px solid var(--line);border-radius:8px;pad
 
 <script>
 const host = window.location.origin;
-let projKey = 'YOUR_PROJECT_KEY';
+let projKey = 'phc_bloodgauge_default';
 let sseSrc = null;
 let flagCache = {};
 let sseLastId = 0;
@@ -407,16 +407,13 @@ async function saveFlag(){
   if(!key)return;
   const enabled=document.getElementById('fl-enabled').checked;
   const rollout_pct=Number(document.getElementById('fl-pct').value);
-  // Fields left out keep their stored value.
-  const flag={flag_key:key,enabled,rollout_pct};
-  const filters=document.getElementById('fl-filters').value.trim();
-  if(filters)flag.filters_json=filters;
-  await api('/api/v1/flags',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(flag)});
+  const filters_json=document.getElementById('fl-filters').value.trim()||'[]';
+  await api('/api/v1/flags',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({flag_key:key,enabled,rollout_pct,filters_json,payload_json:'null'})});
   document.getElementById('fl-key').value='';
   loadFlags();
 }
 async function toggleFlag(f){
-  await api('/api/v1/flags',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({flag_key:f.flag_key,enabled:!f.enabled})});
+  await api('/api/v1/flags',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({flag_key:f.flag_key,enabled:!f.enabled,rollout_pct:f.rollout_pct,filters_json:f.filters_json||'[]',payload_json:f.payload_json||'null'})});
   loadFlags();
 }
 async function delFlag(key){

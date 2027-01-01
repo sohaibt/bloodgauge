@@ -1,9 +1,9 @@
 namespace bloodgauge
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 
 priv fn print_help() needs { std.sys.Stdio } {
-    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("bloodgauge ${VERSION} - Single-binary PostHog-compatible analytics in Blood\n\nUsage:\n  bloodgauge serve [--host 127.0.0.1] [--port 8080] [--db bloodgauge.db] [--no-auth]\n  bloodgauge mcp [--db bloodgauge.db] [--allow-write]\n  bloodgauge bench [--events 1000000] [--users 50000] [--seed 1] [--db bench.db] [--markdown] [--json-out path]\n  bloodgauge --version\n  bloodgauge --help\n\nEnvironment variables:\n  BLOODGAUGE_HOST           Bind address (default 127.0.0.1)\n  BLOODGAUGE_PORT           Bind port (default 8080)\n  BLOODGAUGE_DB             SQLite path (default bloodgauge.db)\n  BLOODGAUGE_ADMIN_TOKEN    Admin password. Required, unless --no-auth is used on 127.0.0.1\n  BLOODGAUGE_MAX_BODY_BYTES Max request payload size (default 2097152)\n  BLOODGAUGE_RATE_LIMIT_RPS Requests/sec GCRA limit (default 500)\n  BLOODGAUGE_RETENTION_DAYS Auto-prune events older than N days (default 90)\n").view_of())
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("bloodgauge ${VERSION} - Columnar PostHog-compatible analytics in Blood\n\nUsage:\n  bloodgauge serve [--host 127.0.0.1] [--port 8080] [--data ./data]\n  bloodgauge mcp [--data ./data] [--project default] [--allow-write]\n  bloodgauge bench [--events 1000000] [--users 50000] [--seed 1] [--data /tmp/bg_bench] [--markdown] [--json-out path]\n  bloodgauge --version\n  bloodgauge --help\n\nEnvironment variables:\n  BLOODGAUGE_HOST           Bind address (default 127.0.0.1)\n  BLOODGAUGE_PORT           Bind port (default 8080)\n  BLOODGAUGE_DATA           Data directory (default ./data)\n  BLOODGAUGE_ADMIN_TOKEN    Required for non-loopback binds and admin UI/API\n  BLOODGAUGE_MAX_BODY_BYTES Max request payload size (default 4194304)\n  BLOODGAUGE_RATE_LIMIT_RPS Requests/sec GCRA limit (default 5000)\n").view_of())
 }
 
 pub fn main() -> u8 {
@@ -26,12 +26,10 @@ pub fn main() -> u8 {
             let host = std.sys.Env.var("BLOODGAUGE_HOST") ?? "127.0.0.1"
             let port_s = std.sys.Env.var("BLOODGAUGE_PORT") ?? "8080"
             let port = (std.num.parse_u64(port_s) catch { _ => 8080u64 }).to_u16()
-            let db_path = std.sys.Env.var("BLOODGAUGE_DB") ?? "bloodgauge.db"
+            let data_dir = std.sys.Env.var("BLOODGAUGE_DATA") ?? "./data"
             let admin_token = std.sys.Env.var("BLOODGAUGE_ADMIN_TOKEN") ?? ""
-            let max_body = std.num.parse_u64(std.sys.Env.var("BLOODGAUGE_MAX_BODY_BYTES") ?? "2097152") catch { _ => 2097152u64 }
-            let rps = std.num.parse_u64(std.sys.Env.var("BLOODGAUGE_RATE_LIMIT_RPS") ?? "500") catch { _ => 500u64 }
-            let ret_days = std.num.parse_u64(std.sys.Env.var("BLOODGAUGE_RETENTION_DAYS") ?? "90") catch { _ => 90u64 }
-            let no_auth = false
+            let max_body = std.num.parse_u64(std.sys.Env.var("BLOODGAUGE_MAX_BODY_BYTES") ?? "4194304") catch { _ => 4194304u64 }
+            let rps = std.num.parse_u64(std.sys.Env.var("BLOODGAUGE_RATE_LIMIT_RPS") ?? "5000") catch { _ => 5000u64 }
             let i = 1u64
             while i < args.len() {
                 let a = args[i]
@@ -41,11 +39,8 @@ pub fn main() -> u8 {
                 } else if a == "--port" && i + 1u64 < args.len() {
                     port = (std.num.parse_u64(args[i + 1u64]) catch { _ => 8080u64 }).to_u16()
                     i += 2u64
-                } else if a == "--no-auth" {
-                    no_auth = true
-                    i += 1u64
-                } else if a == "--db" && i + 1u64 < args.len() {
-                    db_path = args[i + 1u64].clone()
+                } else if (a == "--data" || a == "--db") && i + 1u64 < args.len() {
+                    data_dir = args[i + 1u64].clone()
                     i += 2u64
                 } else {
                     i += 1u64
@@ -54,24 +49,25 @@ pub fn main() -> u8 {
             let cfg = ServerConfig {
                 host: host,
                 port: port,
-                db_path: db_path,
+                data_dir: data_dir,
                 admin_token: admin_token,
                 max_body_bytes: max_body,
                 rate_limit_rps: rps,
-                retention_days: ret_days,
-                cookieless: true,
-                no_auth: no_auth,
             }
             return run_server(cfg)
         }
         if cmd == "mcp" {
-            let db_path = std.sys.Env.var("BLOODGAUGE_DB") ?? "bloodgauge.db"
+            let data_dir = std.sys.Env.var("BLOODGAUGE_DATA") ?? "./data"
+            let project_id = "default"
             let allow_write = false
             let i = 1u64
             while i < args.len() {
                 let a = args[i]
-                if a == "--db" && i + 1u64 < args.len() {
-                    db_path = args[i + 1u64].clone()
+                if (a == "--data" || a == "--db") && i + 1u64 < args.len() {
+                    data_dir = args[i + 1u64].clone()
+                    i += 2u64
+                } else if a == "--project" && i + 1u64 < args.len() {
+                    project_id = args[i + 1u64].clone()
                     i += 2u64
                 } else if a == "--allow-write" {
                     allow_write = true
@@ -80,10 +76,10 @@ pub fn main() -> u8 {
                     i += 1u64
                 }
             }
-            return bloodgauge.mcp.serve_db(db_path, allow_write)
+            return bloodgauge.mcp.serve_store(data_dir, project_id, allow_write)
         }
         if cmd == "bench" {
-            let db_path = "/tmp/bloodgauge_bench.db"
+            let data_dir = "/tmp/bloodgauge_v2_bench"
             let events = 1_000_000u64
             let users = 50_000u64
             let seed = 1u64
@@ -92,8 +88,8 @@ pub fn main() -> u8 {
             let i = 1u64
             while i < args.len() {
                 let a = args[i]
-                if a == "--db" && i + 1u64 < args.len() {
-                    db_path = args[i + 1u64].clone()
+                if (a == "--data" || a == "--db") && i + 1u64 < args.len() {
+                    data_dir = args[i + 1u64].clone()
                     i += 2u64
                 } else if a == "--events" && i + 1u64 < args.len() {
                     events = std.num.parse_u64(args[i + 1u64]) catch { _ => 1_000_000u64 }
@@ -114,7 +110,7 @@ pub fn main() -> u8 {
                     i += 1u64
                 }
             }
-            let report = bloodgauge.bench.run_benchmark(db_path, events, users, seed) catch {
+            let report = bloodgauge.bench.run_benchmark(data_dir, events, users, seed) catch {
                 _ => {
                     std.sys.Stdio.eprintln("bloodgauge bench failed")
                     return 1u8

@@ -189,8 +189,23 @@ priv fn json_value_end(b: [u8], pos: u64) -> u64 fails { GaugeError } {
     i
 }
 
-/// Decode a JSON string literal slice into a plain string.
+/// Decode a JSON string literal slice into a plain string (zero-decode fast path when no backslash escapes).
 priv fn unquote_json_str(raw: [u8]) -> str fails { GaugeError } {
+    if raw.len >= 2u64 && raw[0] == 34u8 && raw[raw.len - 1u64] == 34u8 {
+        let inner = raw[1..(raw.len - 1u64)]
+        let has_esc = false
+        for i in 0..inner.len {
+            if inner[i] == 92u8 {
+                has_esc = true
+                break
+            }
+        }
+        if !has_esc {
+            return std.text.from_utf8_slice(inner) catch {
+                std.Malformed { .. } => fail GaugeError.BadInput { msg: "invalid UTF-8 in JSON string" }
+            }
+        }
+    }
     let s = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail GaugeError.BadInput { msg: "invalid UTF-8 in JSON string" }
     }
     std.json.decode<str>(s) catch { std.json.Bad { .. } => fail GaugeError.BadInput { msg: "invalid JSON string escape" }
@@ -327,25 +342,32 @@ pub fn parse_single_event(event_json: str, default_api_key: str, now_ms: i64, se
         fail GaugeError.BadInput { msg: "event field is required" }
     }
     let props_json = raw_map_obj(m, "properties")
-    let props = parse_json_object_raw(props_json, sip_key) catch { _ => std.SecureMap.with_key<str, str>(sip_key) }
-    if api_key.is_empty() {
-        api_key = raw_map_str(props, "token")
-    }
     let distinct_id = raw_map_str(m, "distinct_id")
-    if distinct_id.is_empty() {
-        distinct_id = raw_map_str(props, "distinct_id")
+    let anon_distinct_id = ""
+    let set_json = raw_map_obj(m, "$$set")
+    let set_once_json = raw_map_obj(m, "$$set_once")
+    let need_props_parse = api_key.is_empty()
+        || distinct_id.is_empty()
+        || props_json.contains("$$anon_distinct_id")
+        || props_json.contains("$$set")
+    if need_props_parse {
+        let props = parse_json_object_raw(props_json, sip_key) catch { _ => std.SecureMap.with_key<str, str>(sip_key) }
+        if api_key.is_empty() {
+            api_key = raw_map_str(props, "token")
+        }
+        if distinct_id.is_empty() {
+            distinct_id = raw_map_str(props, "distinct_id")
+        }
+        anon_distinct_id = raw_map_str(props, "$$anon_distinct_id")
+        if set_json == "{}" {
+            set_json = raw_map_obj(props, "$$set")
+        }
+        if set_once_json == "{}" {
+            set_once_json = raw_map_obj(props, "$$set_once")
+        }
     }
     if distinct_id.is_empty() {
         fail GaugeError.BadInput { msg: "distinct_id is required" }
-    }
-    let anon_distinct_id = raw_map_str(props, "$$anon_distinct_id")
-    let set_json = raw_map_obj(m, "$$set")
-    if set_json == "{}" {
-        set_json = raw_map_obj(props, "$$set")
-    }
-    let set_once_json = raw_map_obj(m, "$$set_once")
-    if set_once_json == "{}" {
-        set_once_json = raw_map_obj(props, "$$set_once")
     }
     let ts_raw = m.get_cloned("timestamp") ?? ""
     let ts_ms = parse_ts_ms(ts_raw, now_ms)
@@ -396,8 +418,8 @@ pub fn decode_posthog_payload(json_str: str, now_ms: i64, seq_start: u64, is_ide
     if m.contains("batch") {
         let batch_raw = m.get_cloned("batch") ?? "[]"
         let items = parse_json_array_raw(batch_raw)?
-        if items.len() > 1000u64 {
-            fail GaugeError.BadInput { msg: "batch exceeds 1000 events limit" }
+        if items.len() > 5000u64 {
+            fail GaugeError.BadInput { msg: "batch exceeds 5000 events limit" }
         }
         let events = Vec.with_capacity<IngestEvent>(items.len())
         let seq = seq_start

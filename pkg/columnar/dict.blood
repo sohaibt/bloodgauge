@@ -1,0 +1,113 @@
+namespace bloodgauge.columnar
+
+/// Per-column string dictionary encoder using std.SecureMap (SipHash) against HashDoS.
+/// Code 0 is reserved for the empty string "".
+pub struct DictEncoder {
+    pub strings: Vec<str>
+    pub index: std.SecureMap<str, u32>
+}
+
+pub fn DictEncoder.new(sip_key: std.crypto.SipKey) -> DictEncoder {
+    let s = Vec.new<str>()
+    let idx = std.SecureMap.with_key<str, u32>(sip_key)
+    s.push("")
+    idx.insert("", 0u32)
+    DictEncoder { strings: s, index: idx }
+}
+
+/// Intern a string and return its compact u32 dictionary code.
+pub fn DictEncoder.intern(mut d: DictEncoder, val: str) -> u32 {
+    if val.is_empty() {
+        return 0u32
+    }
+    if d.index.get_cloned_str(val) is .Some(code) {
+        return code
+    }
+    let code = d.strings.len().to_u32()
+    let owned = val.clone()
+    d.strings.push(owned.clone())
+    d.index.insert(owned, code)
+    code
+}
+
+/// Serialize dictionary table + packed integer codes (u16 when cardinality <= 65536, else u32).
+pub fn encode_dict_column(dict: DictEncoder, codes: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64 + codes.len * 2u64)
+    let n_dict = dict.strings.len()
+    let use_u16 = n_dict <= 65536u64
+    out.push_byte(if use_u16 { 1u8 } else { 2u8 })
+    out.push_u32_le(n_dict.to_u32())
+    for i in 0..n_dict {
+        push_lp_str(mut out, dict.strings[i])
+    }
+    out.push_u32_le(codes.len.to_u32())
+    if use_u16 {
+        for i in 0..codes.len {
+            out.push_u16_le(codes[i].to_u16())
+        }
+    } else {
+        for i in 0..codes.len {
+            out.push_u32_le(codes[i])
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decoded dictionary-encoded string column.
+pub struct DecodedDictColumn {
+    pub strings: Vec<str>
+    pub codes: Vec<u32>
+}
+
+pub fn DecodedDictColumn.get(c: DecodedDictColumn, row: u64) -> str {
+    let code = c.codes[row].to_u64()
+    if code < c.strings.len() {
+        c.strings[code].clone()
+    } else {
+        ""
+    }
+}
+
+/// Decode a dictionary-encoded string column from raw (decompressed) bytes.
+pub fn decode_dict_column(b: [u8]) -> DecodedDictColumn fails { ColError } {
+    if b.len < 9u64 {
+        fail ColError.Corrupt { msg: "truncated dict column header" }
+    }
+    let width = b[0]
+    if width != 1u8 && width != 2u8 {
+        fail ColError.Corrupt { msg: "unsupported dict code width" }
+    }
+    let n_dict = read_u32_le(b, 1u64).to_u64()
+    let pos = 5u64
+    let strings = Vec.with_capacity<str>(n_dict)
+    for _i in 0..n_dict {
+        let (s, next_pos) = read_lp_str(b, pos)?
+        strings.push(s)
+        pos = next_pos
+    }
+    if pos + 4u64 > b.len {
+        fail ColError.Corrupt { msg: "truncated dict row count" }
+    }
+    let n_rows = read_u32_le(b, pos).to_u64()
+    pos += 4u64
+    let codes = Vec.with_capacity<u32>(n_rows)
+    if width == 1u8 {
+        if pos + n_rows * 2u64 > b.len {
+            fail ColError.Corrupt { msg: "truncated u16 dict codes" }
+        }
+        for _i in 0..n_rows {
+            let c = (b[pos].to_u32()) | (b[pos + 1u64].to_u32() << 8u32)
+            codes.push(c)
+            pos += 2u64
+        }
+    } else {
+        if pos + n_rows * 4u64 > b.len {
+            fail ColError.Corrupt { msg: "truncated u32 dict codes" }
+        }
+        for _i in 0..n_rows {
+            codes.push(read_u32_le(b, pos))
+            pos += 4u64
+        }
+    }
+    DecodedDictColumn { strings: strings, codes: codes }
+}

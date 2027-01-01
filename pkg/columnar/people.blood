@@ -1,0 +1,396 @@
+namespace bloodgauge.columnar
+
+/// Zero-rewrite Union-Find person directory with SipHash protection and GDPR tombstones.
+pub struct PeopleStore {
+    pub dir: str
+    pub sip_key: std.crypto.SipKey
+    pub next_person_id: u64
+    pub distinct_to_person: std.SecureMap<str, u64>
+    pub person_distinct_ids: Map<u64, Vec<str>>
+    pub parent: Map<u64, u64>
+    pub props: Map<u64, str>
+    pub first_seen: Map<u64, i64>
+    pub last_seen: Map<u64, i64>
+    pub tombstoned: Set<u64>
+}
+
+pub fn PeopleStore.new(dir: str, sip_key: std.crypto.SipKey) -> PeopleStore {
+    PeopleStore {
+        dir: dir.clone(),
+        sip_key: sip_key,
+        next_person_id: 1u64,
+        distinct_to_person: std.SecureMap.with_key<str, u64>(sip_key),
+        person_distinct_ids: Map.new<u64, Vec<str>>(),
+        parent: Map.new<u64, u64>(),
+        props: Map.new<u64, str>(),
+        first_seen: Map.new<u64, i64>(),
+        last_seen: Map.new<u64, i64>(),
+        tombstoned: Set.new<u64>(),
+    }
+}
+
+/// Merge JSON objects (overwrite=true for $set, overwrite=false for $set_once).
+pub fn merge_person_props_json(base_json: str, overlay_json: str, overwrite: bool, sip_key: std.crypto.SipKey) -> str {
+    let ov_t = overlay_json.trim()
+    if ov_t.is_empty() || ov_t == "{}" {
+        return if base_json.trim().is_empty() { "{}" } else { base_json.clone() }
+    }
+    let base = parse_top_level_props(base_json, sip_key)
+    let overlay = parse_top_level_props(ov_t, sip_key)
+    let keys = Vec.new<str>()
+    let vals = Vec.new<str>()
+    let _ = overlay.for_each { k, v =>
+        if overwrite || !base.contains_str(k) {
+            keys.push(k.clone())
+            vals.push(v.clone())
+        }
+    }
+    if keys.is_empty() {
+        return if base_json.trim().is_empty() { "{}" } else { base_json.clone() }
+    }
+    for i in 0..keys.len() {
+        base.insert(keys[i].clone(), vals[i].clone())
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let first = true
+    let _ = base.for_each { k, v =>
+        if !first { out.push_byte(44u8) }
+        first = false
+        std.json.push_str_with(mut out, k, std.json.PutStrOptions {})
+        out.push_byte(58u8)
+        out.push_str(v)
+    }
+    out.push_byte(125u8)
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Union-Find root lookup with iterative path compression.
+pub fn PeopleStore.find_canonical(mut p: PeopleStore, person_id: u64) -> u64 {
+    let cur = person_id
+    let steps = 0u64
+    while steps < 64u64 {
+        let next = match p.parent.lookup(cur) {
+            .Some(par) => par,
+            .None => break,
+        }
+        if next == cur { break }
+        cur = next
+        steps += 1u64
+    }
+    let root = cur
+    let node = person_id
+    let csteps = 0u64
+    while node != root && csteps < 64u64 {
+        let next = match p.parent.lookup(node) {
+            .Some(par) => par,
+            .None => break,
+        }
+        if next == node { break }
+        p.parent.insert(node, root)
+        node = next
+        csteps += 1u64
+    }
+    root
+}
+
+/// Read-only canonical lookup (safe without mutating path).
+pub fn PeopleStore.canonical_readonly(p: PeopleStore, person_id: u64) -> u64 {
+    let cur = person_id
+    let steps = 0u64
+    while steps < 64u64 {
+        let next = match p.parent.lookup(cur) {
+            .Some(par) => par,
+            .None => break,
+        }
+        if next == cur { break }
+        cur = next
+        steps += 1u64
+    }
+    cur
+}
+
+/// Returns true if the person (or its canonical merged root) has a GDPR tombstone.
+pub fn PeopleStore.is_tombstoned(p: PeopleStore, person_id: u64) -> bool {
+    if p.tombstoned.contains(person_id) { return true }
+    let root = p.canonical_readonly(person_id)
+    p.tombstoned.contains(root)
+}
+
+/// Resolve a distinct_id to its canonical person_id, creating a new person record if unseen.
+pub fn PeopleStore.resolve_or_create(mut p: PeopleStore, distinct_id: str, ts_ms: i64) -> (u64, bool) {
+    if p.distinct_to_person.get_cloned_str(distinct_id) is .Some(pid) {
+        let canon = p.find_canonical(pid)
+        let fs = p.first_seen.lookup(canon) ?? ts_ms
+        if ts_ms < fs { p.first_seen.insert(canon, ts_ms) }
+        let ls = p.last_seen.lookup(canon) ?? ts_ms
+        if ts_ms > ls { p.last_seen.insert(canon, ts_ms) }
+        return (canon, false)
+    }
+    let pid = p.next_person_id
+    p.next_person_id += 1u64
+    let did = distinct_id.clone()
+    p.distinct_to_person.insert(did.clone(), pid)
+    p.parent.insert(pid, pid)
+    p.first_seen.insert(pid, ts_ms)
+    p.last_seen.insert(pid, ts_ms)
+    p.props.insert(pid, "{}")
+    p.person_distinct_ids.insert(pid, [did])
+    (pid, true)
+}
+
+/// Authoritatively bind a WAL event's person_id -> distinct_id during crash replay
+/// so people IDs can never diverge from WAL even if people.blood lagged before SIGKILL.
+pub fn PeopleStore.bind_wal_person(mut p: PeopleStore, person_id: u64, distinct_id: str, ts_ms: i64) -> u64 {
+    if person_id == 0u64 {
+        let (pid, _) = p.resolve_or_create(distinct_id, ts_ms)
+        return pid
+    }
+    let did = distinct_id.clone()
+    p.distinct_to_person.insert(did.clone(), person_id)
+    if p.parent.lookup(person_id).is_none() {
+        p.parent.insert(person_id, person_id)
+    }
+    if person_id >= p.next_person_id {
+        p.next_person_id = person_id + 1u64
+    }
+    let canon = p.find_canonical(person_id)
+    let fs = p.first_seen.lookup(canon) ?? ts_ms
+    if fs == 0i64 || ts_ms < fs { p.first_seen.insert(canon, ts_ms) }
+    let ls = p.last_seen.lookup(canon) ?? ts_ms
+    if ts_ms > ls { p.last_seen.insert(canon, ts_ms) }
+    let dids = p.person_distinct_ids.lookup(canon) ?? []
+    if !dids.contains(did) {
+        dids.push(did)
+    }
+    p.person_distinct_ids.insert(canon, dids)
+    if p.props.lookup(canon).is_none() {
+        p.props.insert(canon, "{}")
+    }
+    canon
+}
+
+/// Zero-rewrite Union-Find merge: merges `anon_id` into `target_id`.
+pub fn PeopleStore.merge_ids(mut p: PeopleStore, anon_pid: u64, target_pid: u64) -> (u64, u64, bool) {
+    let r_anon = p.find_canonical(anon_pid)
+    let r_target = p.find_canonical(target_pid)
+    if r_anon == r_target {
+        return (r_anon, r_target, false)
+    }
+    p.parent.insert(r_anon, r_target)
+    if p.tombstoned.contains(r_anon) || p.tombstoned.contains(r_target) {
+        let _ = p.tombstoned.insert(r_anon)
+        let _ = p.tombstoned.insert(r_target)
+    }
+    let fs_a = p.first_seen.lookup(r_anon) ?? 0i64
+    let fs_t = p.first_seen.lookup(r_target) ?? fs_a
+    if fs_a > 0i64 && (fs_t == 0i64 || fs_a < fs_t) {
+        p.first_seen.insert(r_target, fs_a)
+    }
+    let ls_a = p.last_seen.lookup(r_anon) ?? 0i64
+    let ls_t = p.last_seen.lookup(r_target) ?? 0i64
+    if ls_a > ls_t {
+        p.last_seen.insert(r_target, ls_a)
+    }
+    let src_dids = p.person_distinct_ids.lookup(r_anon) ?? []
+    let dst_dids = p.person_distinct_ids.lookup(r_target) ?? []
+    for d in src_dids {
+        if !dst_dids.contains(d) {
+            dst_dids.push(d.clone())
+        }
+    }
+    p.person_distinct_ids.insert(r_target, dst_dids)
+    let src_props = p.props.lookup(r_anon) ?? "{}"
+    let dst_props = p.props.lookup(r_target) ?? "{}"
+    if !src_props.is_empty() && src_props != "{}" {
+        let merged_props = merge_person_props_json(dst_props, src_props, false, p.sip_key)
+        p.props.insert(r_target, merged_props)
+    }
+    (r_anon, r_target, true)
+}
+
+/// Apply a GDPR tombstone to `person_id` and its canonical root.
+pub fn PeopleStore.add_tombstone(mut p: PeopleStore, person_id: u64) -> u64 {
+    let root = p.find_canonical(person_id)
+    let _ = p.tombstoned.insert(person_id)
+    let _ = p.tombstoned.insert(root)
+    root
+}
+
+/// Load people state from disk (`people.blood`, `people.merges`, `people.tombstones`, `people.props`).
+pub fn PeopleStore.load(dir: str, sip_key: std.crypto.SipKey) -> PeopleStore needs { std.sys.Fs } {
+    let p = PeopleStore.new(dir.clone(), sip_key)
+    let p_path = std.path.join(dir, "people.blood")
+    if (std.sys.Fs.exists(p_path) catch { _ => false }) {
+        let data = std.sys.Fs.read(p_path) catch { _ => [] }
+        let s = data.view_of()
+        let pos = 0u64
+        while pos + 16u64 <= s.len {
+            let pid = read_u64_le(s, pos)
+            let ts_ms = read_i64_le(s, pos + 8u64)
+            let res = try read_lp_str(s, pos + 16u64)
+            let .Ok((did, next_pos)) = res else { break }
+            p.distinct_to_person.insert(did.clone(), pid)
+            if p.parent.lookup(pid).is_none() {
+                p.parent.insert(pid, pid)
+            }
+            if pid >= p.next_person_id {
+                p.next_person_id = pid + 1u64
+            }
+            p.first_seen.insert(pid, ts_ms)
+            p.last_seen.insert(pid, ts_ms)
+            let dids = p.person_distinct_ids.lookup(pid) ?? []
+            if !dids.contains(did) { dids.push(did) }
+            p.person_distinct_ids.insert(pid, dids)
+            pos = next_pos
+        }
+    }
+    let m_path = std.path.join(dir, "people.merges")
+    if (std.sys.Fs.exists(m_path) catch { _ => false }) {
+        let data = std.sys.Fs.read(m_path) catch { _ => [] }
+        let s = data.view_of()
+        let pos = 0u64
+        while pos + 16u64 <= s.len {
+            let anon_pid = read_u64_le(s, pos)
+            let target_pid = read_u64_le(s, pos + 8u64)
+            let _ = p.merge_ids(anon_pid, target_pid)
+            pos += 16u64
+        }
+    }
+    let t_path = std.path.join(dir, "people.tombstones")
+    if (std.sys.Fs.exists(t_path) catch { _ => false }) {
+        let data = std.sys.Fs.read(t_path) catch { _ => [] }
+        let s = data.view_of()
+        let pos = 0u64
+        while pos + 16u64 <= s.len {
+            let pid = read_u64_le(s, pos)
+            let _ = p.add_tombstone(pid)
+            pos += 16u64
+        }
+    }
+    let pr_path = std.path.join(dir, "people.props")
+    if (std.sys.Fs.exists(pr_path) catch { _ => false }) {
+        let data = std.sys.Fs.read(pr_path) catch { _ => [] }
+        let s = data.view_of()
+        let pos = 0u64
+        while pos + 8u64 <= s.len {
+            let pid = read_u64_le(s, pos)
+            let res = try read_lp_str(s, pos + 8u64)
+            let .Ok((pj, next_pos)) = res else { break }
+            let canon = p.find_canonical(pid)
+            p.props.insert(canon, pj)
+            pos = next_pos
+        }
+    }
+    p
+}
+
+/// Append newly created distinct_id -> person_id records to `people.blood` (optional fsync).
+pub fn PeopleStore.append_new_people(p: PeopleStore, buf: [u8], force_sync: bool) needs { std.sys.Fs } fails { ColError } {
+    if buf.len == 0u64 && !force_sync { return () }
+    let path = std.path.join(p.dir, "people.blood")
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate) catch {
+        _ => fail ColError.Io { msg: "failed to open people.blood" }
+    }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    if buf.len > 0u64 {
+        let sz = std.sys.Fs.size(fd) catch { _ => 0u64 }
+        let _ = std.sys.Fs.write_at(fd, sz, buf) catch {
+            _ => fail ColError.Io { msg: "failed to append people.blood" }
+        }
+    }
+    if force_sync {
+        let _ = try std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)
+    }
+}
+
+/// Append merge edge (anon_pid, target_pid) to `people.merges`.
+pub fn PeopleStore.append_merge(p: PeopleStore, anon_pid: u64, target_pid: u64) needs { std.sys.Fs } fails { ColError } {
+    let path = std.path.join(p.dir, "people.merges")
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate) catch {
+        _ => fail ColError.Io { msg: "failed to open people.merges" }
+    }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let buf = std.bytes.Bytes.with_capacity(16u64)
+    buf.push_u64_le(anon_pid)
+    buf.push_u64_le(target_pid)
+    let sz = std.sys.Fs.size(fd) catch { _ => 0u64 }
+    let _ = std.sys.Fs.write_at(fd, sz, buf.view_of()) catch {
+        _ => fail ColError.Io { msg: "failed to append people.merges" }
+    }
+    let _ = try std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)
+}
+
+/// Append GDPR tombstone record to `people.tombstones`.
+pub fn PeopleStore.append_tombstone(p: PeopleStore, person_id: u64, ts_ms: i64) needs { std.sys.Fs } fails { ColError } {
+    let path = std.path.join(p.dir, "people.tombstones")
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate) catch {
+        _ => fail ColError.Io { msg: "failed to open people.tombstones" }
+    }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let buf = std.bytes.Bytes.with_capacity(16u64)
+    buf.push_u64_le(person_id)
+    buf.push_u64_le(ts_ms.to_u64())
+    let sz = std.sys.Fs.size(fd) catch { _ => 0u64 }
+    let _ = std.sys.Fs.write_at(fd, sz, buf.view_of()) catch {
+        _ => fail ColError.Io { msg: "failed to append people.tombstones" }
+    }
+    let _ = try std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)
+}
+
+/// Append person properties snapshot to `people.props`.
+pub fn PeopleStore.append_props(p: PeopleStore, person_id: u64, props_json: str, force_sync: bool) needs { std.sys.Fs } fails { ColError } {
+    let path = std.path.join(p.dir, "people.props")
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate) catch {
+        _ => fail ColError.Io { msg: "failed to open people.props" }
+    }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let buf = std.bytes.Bytes.with_capacity(16u64 + props_json.len())
+    buf.push_u64_le(person_id)
+    push_lp_str(mut buf, props_json)
+    let sz = std.sys.Fs.size(fd) catch { _ => 0u64 }
+    let _ = std.sys.Fs.write_at(fd, sz, buf.view_of()) catch {
+        _ => fail ColError.Io { msg: "failed to append people.props" }
+    }
+    if force_sync {
+        let _ = try std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)
+    }
+}
+
+/// Sync people files durably when flushing a partition or shutting down.
+pub fn PeopleStore.sync_files(p: PeopleStore) needs { std.sys.Fs } {
+    let names = ["people.blood", "people.props"]
+    for n in names {
+        let path = std.path.join(p.dir, n)
+        if (std.sys.Fs.exists(path) catch { _ => false }) {
+            if (try std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)) is .Ok(fd) {
+                let _ = try std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)
+                let _ = try std.sys.Fs.close(move fd)
+            }
+        }
+    }
+}
+
+/// List non-tombstoned canonical persons (up to `limit`).
+pub fn PeopleStore.list_persons(p: PeopleStore, limit: u64) -> Vec<StoredPerson> {
+    let out = Vec.new<StoredPerson>()
+    let seen = Set.new<u64>()
+    let lim = if limit == 0u64 { 50u64 } else { limit }
+    let _ = p.person_distinct_ids.for_each { pid, dids =>
+        if out.len() >= lim { return () }
+        let canon = p.canonical_readonly(pid)
+        if seen.contains(canon) { return () }
+        if p.is_tombstoned(canon) { return () }
+        let _ = seen.insert(canon)
+        out.push(StoredPerson {
+            person_id: canon,
+            canonical_id: canon,
+            props_json: p.props.lookup(canon) ?? "{}",
+            first_seen_ms: p.first_seen.lookup(canon) ?? 0i64,
+            last_seen_ms: p.last_seen.lookup(canon) ?? 0i64,
+            tombstoned: false,
+            distinct_ids: p.person_distinct_ids.lookup(canon) ?? dids.clone(),
+        })
+    }
+    out
+}

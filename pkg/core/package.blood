@@ -1,12 +1,11 @@
 Package {
     name: "bloodgauge.core"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: [.Fs, .Clock, .Random, .Env, .Stdio]
     test_caps: [.Fs, .Clock, .Random, .Env, .Stdio]
     deps: [
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
-        Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bloodgauge.columnar", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+        Dep { name: "bloodgauge.auth", caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
         Dep { name: "sketch", source: .Blood }
         Dep { name: "bitmap", source: .Blood }
         Dep { name: "cache", source: .Blood, caps: [.Clock] }

@@ -1,0 +1,253 @@
+namespace bloodgauge.columnar
+
+/// WAL frame magic bytes: "BGW1" (0x42, 0x47, 0x57, 0x31).
+pub const WAL_MAGIC: u32 = 0x31574742u32
+pub const WAL_HEADER_LEN: u64 = 12u64
+
+pub const WAL_KIND_EVENT: u8 = 1u8
+pub const WAL_KIND_MERGE: u8 = 2u8
+pub const WAL_KIND_TOMBSTONE: u8 = 3u8
+pub const WAL_KIND_PERSON_PROPS: u8 = 4u8
+
+/// Maximum single WAL frame payload (16 MiB guard against corrupt length fields).
+pub const WAL_MAX_FRAME_LEN: u64 = 16_777_216u64
+
+/// Decoded WAL record produced during crash-safe replay.
+pub enum WalRecord {
+    Event { seq_id: i64, ts_ms: i64, person_id: u64, event_uuid: str, event_name: str, distinct_id: str, props_json: str }
+    Merge { anon_person_id: u64, canonical_person_id: u64 }
+    Tombstone { person_id: u64, ts_ms: i64 }
+    PersonProps { person_id: u64, props_json: str, ts_ms: i64 }
+}
+
+/// Append a single CRC32C-framed record into `out` buffer.
+pub fn encode_wal_frame(mut out: std.bytes.Bytes, payload: [u8]) {
+    let crc = std.hash.crc32c(payload)
+    out.push_u32_le(WAL_MAGIC)
+    out.push_u32_le(payload.len.to_u32())
+    out.push_u32_le(crc)
+    if payload.len > 0u64 {
+        out.push_bytes(payload)
+    }
+}
+
+/// Encode an event record payload into `buf`.
+pub fn encode_wal_event_payload(mut buf: std.bytes.Bytes, seq_id: i64, ts_ms: i64, person_id: u64, event_uuid: str, event_name: str, distinct_id: str, props_json: str) {
+    buf.clear()
+    buf.push_byte(WAL_KIND_EVENT)
+    buf.push_u64_le(seq_id.to_u64())
+    buf.push_u64_le(ts_ms.to_u64())
+    buf.push_u64_le(person_id)
+    push_lp_str(mut buf, event_uuid)
+    push_lp_str(mut buf, event_name)
+    push_lp_str(mut buf, distinct_id)
+    push_lp_str(mut buf, props_json)
+}
+
+/// Encode a person merge payload into `buf`.
+pub fn encode_wal_merge_payload(mut buf: std.bytes.Bytes, anon_pid: u64, canon_pid: u64) {
+    buf.clear()
+    buf.push_byte(WAL_KIND_MERGE)
+    buf.push_u64_le(anon_pid)
+    buf.push_u64_le(canon_pid)
+}
+
+/// Encode a GDPR tombstone payload into `buf`.
+pub fn encode_wal_tombstone_payload(mut buf: std.bytes.Bytes, person_id: u64, ts_ms: i64) {
+    buf.clear()
+    buf.push_byte(WAL_KIND_TOMBSTONE)
+    buf.push_u64_le(person_id)
+    buf.push_u64_le(ts_ms.to_u64())
+}
+
+/// Encode a person props update payload into `buf`.
+pub fn encode_wal_person_props_payload(mut buf: std.bytes.Bytes, person_id: u64, props_json: str, ts_ms: i64) {
+    buf.clear()
+    buf.push_byte(WAL_KIND_PERSON_PROPS)
+    buf.push_u64_le(person_id)
+    buf.push_u64_le(ts_ms.to_u64())
+    push_lp_str(mut buf, props_json)
+}
+
+/// Decode a single WAL payload slice into a WalRecord.
+pub fn decode_wal_payload(p: [u8]) -> WalRecord fails { ColError } {
+    if p.len < 1u64 {
+        fail ColError.Corrupt { msg: "empty WAL payload" }
+    }
+    let kind = p[0]
+    if kind == WAL_KIND_EVENT {
+        if p.len < 25u64 {
+            fail ColError.Corrupt { msg: "truncated WAL event header" }
+        }
+        let seq_id = read_i64_le(p, 1u64)
+        let ts_ms = read_i64_le(p, 9u64)
+        let person_id = read_u64_le(p, 17u64)
+        let pos = 25u64
+        let (event_uuid, p1) = read_lp_str(p, pos)?
+        let (event_name, p2) = read_lp_str(p, p1)?
+        let (distinct_id, p3) = read_lp_str(p, p2)?
+        let (props_json, _p4) = read_lp_str(p, p3)?
+        return WalRecord.Event {
+            seq_id: seq_id,
+            ts_ms: ts_ms,
+            person_id: person_id,
+            event_uuid: event_uuid,
+            event_name: event_name,
+            distinct_id: distinct_id,
+            props_json: props_json,
+        }
+    }
+    if kind == WAL_KIND_MERGE {
+        if p.len < 17u64 {
+            fail ColError.Corrupt { msg: "truncated WAL merge record" }
+        }
+        return WalRecord.Merge {
+            anon_person_id: read_u64_le(p, 1u64),
+            canonical_person_id: read_u64_le(p, 9u64),
+        }
+    }
+    if kind == WAL_KIND_TOMBSTONE {
+        if p.len < 17u64 {
+            fail ColError.Corrupt { msg: "truncated WAL tombstone record" }
+        }
+        return WalRecord.Tombstone {
+            person_id: read_u64_le(p, 1u64),
+            ts_ms: read_i64_le(p, 9u64),
+        }
+    }
+    if kind == WAL_KIND_PERSON_PROPS {
+        if p.len < 17u64 {
+            fail ColError.Corrupt { msg: "truncated WAL person_props header" }
+        }
+        let person_id = read_u64_le(p, 1u64)
+        let ts_ms = read_i64_le(p, 9u64)
+        let (props_json, _p1) = read_lp_str(p, 17u64)?
+        return WalRecord.PersonProps {
+            person_id: person_id,
+            props_json: props_json,
+            ts_ms: ts_ms,
+        }
+    }
+    fail ColError.Corrupt { msg: "unknown WAL record kind" }
+}
+
+/// Replay result from scanning a WAL byte buffer.
+pub struct WalReplayResult {
+    pub records: Vec<WalRecord>
+    pub valid_offset: u64
+    pub truncated_tail: bool
+}
+
+/// Crash-safe replay over raw WAL bytes. Stops cleanly at the first torn/corrupt tail frame.
+pub fn replay_wal_bytes(data: [u8]) -> WalReplayResult {
+    let records = Vec.new<WalRecord>()
+    let pos = 0u64
+    let truncated = false
+    while pos + WAL_HEADER_LEN <= data.len {
+        let magic = read_u32_le(data, pos)
+        if magic != WAL_MAGIC {
+            truncated = true
+            break
+        }
+        let plen = read_u32_le(data, pos + 4u64).to_u64()
+        let expected_crc = read_u32_le(data, pos + 8u64)
+        if plen > WAL_MAX_FRAME_LEN || pos + WAL_HEADER_LEN + plen > data.len {
+            truncated = true
+            break
+        }
+        let payload = data[(pos + WAL_HEADER_LEN)..(pos + WAL_HEADER_LEN + plen)]
+        let actual_crc = std.hash.crc32c(payload)
+        if actual_crc != expected_crc {
+            truncated = true
+            break
+        }
+        match (try decode_wal_payload(payload)) {
+            .Ok(rec) => {
+                records.push(move rec)
+                pos += WAL_HEADER_LEN + plen
+            },
+            .Err(_) => {
+                truncated = true
+                break
+            },
+        }
+    }
+    if pos < data.len {
+        truncated = true
+    }
+    WalReplayResult {
+        records: records,
+        valid_offset: pos,
+        truncated_tail: truncated,
+    }
+}
+
+/// Append-only WAL writer with periodic fsync tracking.
+pub struct WalWriter {
+    pub path: str
+    pub offset: u64
+    pub dirty: bool
+    pub last_sync_ms: i64
+    pub sync_interval_ms: i64
+    pub pending_bytes: u64
+}
+
+pub fn WalWriter.new(path: str, initial_offset: u64, now_ms: i64, sync_interval_ms: i64) -> WalWriter {
+    WalWriter {
+        path: path.clone(),
+        offset: initial_offset,
+        dirty: false,
+        last_sync_ms: now_ms,
+        sync_interval_ms: sync_interval_ms,
+        pending_bytes: 0u64,
+    }
+}
+
+/// Write a pre-encoded batch of WAL frames in one OS write syscall.
+/// Syncs immediately if `force_sync` is true or `sync_interval_ms` has elapsed.
+pub fn WalWriter.append_and_maybe_sync(mut w: WalWriter, batch_bytes: [u8], now_ms: i64, force_sync: bool) -> bool needs { std.sys.Fs } fails { ColError } {
+    if batch_bytes.len == 0u64 && !force_sync {
+        return false
+    }
+    let fd = std.sys.Fs.open(w.path, std.sys.OpenHow.ReadWriteCreate) catch {
+        _ => fail ColError.Io { msg: "failed to open WAL file" }
+    }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    if batch_bytes.len > 0u64 {
+        let _ = std.sys.Fs.write_at(fd, w.offset, batch_bytes) catch {
+            _ => fail ColError.Io { msg: "failed to append WAL batch" }
+        }
+        w.offset += batch_bytes.len
+        w.pending_bytes += batch_bytes.len
+        w.dirty = true
+    }
+    let should_sync = w.dirty && (force_sync || (now_ms - w.last_sync_ms) >= w.sync_interval_ms)
+    if should_sync {
+        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered) catch {
+            _ => fail ColError.Io { msg: "failed to fsync WAL" }
+        }
+        w.dirty = false
+        w.pending_bytes = 0u64
+        w.last_sync_ms = now_ms
+        return true
+    }
+    false
+}
+
+/// Truncate WAL cleanly after an immutable columnar partition has been fsynced and renamed.
+pub fn WalWriter.truncate_clean(mut w: WalWriter, now_ms: i64) needs { std.sys.Fs } fails { ColError } {
+    let fd = std.sys.Fs.open(w.path, std.sys.OpenHow.ReadWriteCreate) catch {
+        _ => fail ColError.Io { msg: "failed to open WAL for truncate" }
+    }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    std.sys.Fs.truncate(fd, 0u64) catch {
+        _ => fail ColError.Io { msg: "failed to truncate WAL" }
+    }
+    std.sys.Fs.sync(fd, std.os.SyncMode.Ordered) catch {
+        _ => fail ColError.Io { msg: "failed to sync truncated WAL" }
+    }
+    w.offset = 0u64
+    w.dirty = false
+    w.pending_bytes = 0u64
+    w.last_sync_ms = now_ms
+}

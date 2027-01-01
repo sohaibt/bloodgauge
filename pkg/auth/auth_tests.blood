@@ -1,0 +1,22 @@
+namespace bloodgauge.auth
+
+test "auth: multi-project token lookup and scoped API keys" {
+    let now_ms = 1767182400000i64
+    let reg = AuthRegistry.new("root-secret", now_ms)
+    let p2 = reg.add_project("staging", "Staging App", "staging", "phc_staging_1234", now_ms) catch {
+        _ => { assert(false); return }
+    }
+    assert(p2.id == "staging")
+    assert(reg.resolve_project_by_token("phc_bloodgauge_default").is_some())
+    assert(reg.resolve_project_by_token("phc_staging_1234").is_some())
+    assert(reg.resolve_project_by_token("phc_wrong_token").is_none())
+
+    let _ = reg.add_api_key("k1", "Reader", "phx_reader_abcdef", ["events:read", "query:read"], ["staging"], now_ms) catch {
+        _ => { assert(false); return }
+    }
+    assert(reg.authorize("root-secret", "admin:*", "default"))
+    assert(reg.authorize("phx_reader_abcdef", "events:read", "staging"))
+    assert(!reg.authorize("phx_reader_abcdef", "events:read", "default"))
+    assert(!reg.authorize("phx_reader_abcdef", "flags:write", "staging"))
+    assert(!reg.authorize("wrong-token", "events:read", "staging"))
+}

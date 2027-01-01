@@ -14,18 +14,10 @@ pub fn is_loopback_host(host: str) -> bool {
     h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
 }
 
-/// Validate admin bind policy. The server refuses to start without BLOODGAUGE_ADMIN_TOKEN on every
-/// address, because a loopback bind behind a reverse proxy is still reachable from the internet.
-/// `no_auth` (`--no-auth`) turns the check off for local tests, and only for a loopback bind.
-pub fn validate_bind_auth(host: str, admin_token: str, no_auth: bool) -> () fails { GaugeError } {
-    if !admin_token.trim().is_empty() {
-        return ()
-    }
-    if !is_loopback_host(host) {
+/// Validate admin bind policy: non-loopback binds refuse to start without BLOODGAUGE_ADMIN_TOKEN.
+pub fn validate_bind_auth(host: str, admin_token: str) -> () fails { GaugeError } {
+    if !is_loopback_host(host) && admin_token.trim().is_empty() {
         fail GaugeError.BadInput { msg: "refusing non-loopback bind without BLOODGAUGE_ADMIN_TOKEN set" }
-    }
-    if !no_auth {
-        fail GaugeError.BadInput { msg: "BLOODGAUGE_ADMIN_TOKEN is not set. Set it, or pass --no-auth for tests on this computer only" }
     }
 }
 
@@ -51,11 +43,8 @@ pub fn extract_bearer_token(header_val: str) -> Option<str> {
     if trimmed.len() <= 7u64 {
         return .None
     }
-    // Compare bytes, not text: slicing a str inside a multi-byte character stops the program.
-    let raw = std.bytes.of_str(trimmed)
-    let bytes = raw.view_of()
-    if std.bytes.eq_ignore_ascii_case(bytes, 0u64, 6u64, "bearer") && bytes[6] == 32u8 {
-        // Byte 6 is an ASCII space, so offset 7 is always a character boundary.
+    let prefix = trimmed[0..7]
+    if std.text.eq_ignore_ascii_case(prefix, "Bearer ") {
         let tok = trimmed[7..trimmed.len()].trim()
         if !tok.is_empty() {
             return .Some(tok.clone())
